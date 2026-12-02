@@ -84,10 +84,13 @@ def moduleOf (n : Name) : M (Option (Name × Origin)) := do
 def fileOf (mod : Name) : M (Option String) := do
   let ctx ← read
   if let some f := (← ctx.files.get)[mod]? then return f
-  let f ← try
-      let p ← findLean ctx.srcPath mod
-      pure (some (← IO.FS.realPath p).toString)
-    catch _ => pure none
+  -- Each source directory is tried: packages can share the first part of a module name.
+  let mut f := none
+  for dir in ctx.srcPath do
+    let p := modToFilePath dir mod "lean"
+    if ← p.pathExists then
+      f := some (← IO.FS.realPath p).toString
+      break
   ctx.files.modify (·.insert mod f)
   return f
 
@@ -339,29 +342,69 @@ def loadable (built : Array Name) (without : NameSet) : IO (Array Name) := do
         changed := true
   return built.filter (good.contains ·)
 
-/-- The module an import failed on because it declares a name another module declares
-(two programs each with a `main`). -/
-def clashingModule? (message : String) : Option Name :=
+/-- The two modules an import failed on because both declare one name: the one being
+loaded, and the one that had the name already. -/
+def clash? (message : String) : Option (Name × Name) :=
   match message.splitOn "import " with
   | _ :: rest :: _ =>
     match rest.splitOn " failed, environment already contains" with
-    | mod :: _ :: _ => some mod.toName
+    | mod :: after :: _ =>
+      match after.splitOn " from " with
+      | _ :: other :: _ => some (mod.toName, (ofChars (other.toList.takeWhile fun c => !c.isWhitespace)).toName)
+      | _ => none
     | _ => none
   | _ => none
 
-/-- Loads as many of the built modules as can be loaded together. -/
-partial def importLoadable (built : Array Name) (without : NameSet := {}) :
-    IO (Environment × Array Name) := do
+/-- The imports of any module, read from its file once. -/
+def importsOf (seen : IO.Ref (Std.HashMap Name (Array Name))) (m : Name) : IO (Array Name) := do
+  if let some imports := (← seen.get)[m]? then return imports
+  let imports ← try
+      let (data, _) ← readModuleData (← findOLean m)
+      pure (data.imports.map (·.module))
+    catch _ => pure #[]
+  seen.modify (·.insert m imports)
+  return imports
+
+/-- Whether a module is, or imports through any number of others, the module `goal`. -/
+partial def reaches (seen : IO.Ref (Std.HashMap Name (Array Name)))
+    (known : IO.Ref (Std.HashMap Name Bool)) (goal : Name) (m : Name) : IO Bool := do
+  if m == goal then return true
+  if let some r := (← known.get)[m]? then return r
+  known.modify (·.insert m false)
+  let mut found := false
+  for i in ← importsOf seen m do
+    if ← reaches seen known goal i then
+      found := true
+      break
+  known.modify (·.insert m found)
+  return found
+
+/-- Loads as many of the built modules as can be loaded together. Where two modules declare
+one name (two programs each with a `main`, or two libraries that cannot be used at once),
+the modules of the project that use one of the two are left out: the one fewer use. -/
+partial def importLoadable (built : Array Name) (without : NameSet := {})
+    (said : Array String := #[]) : IO (Environment × Array Name × Array String) := do
   let mods ← loadable built without
   let imports := mods.map fun m => ({ module := m, importAll := true } : Import)
   -- Each import clears the flag when it ends.
   unsafe enableInitializersExecution
   try
-    return (← importModules imports {} (loadExts := true), mods)
+    return (← importModules imports {} (loadExts := true), mods, said)
   catch e =>
-    match clashingModule? (toString e) with
-    | some m => if without.contains m then throw e else importLoadable built (without.insert m)
-    | none => throw e
+    let some (a, b) := clash? (toString e) | throw e
+    let seen ← IO.mkRef {}
+    let users (goal : Name) : IO (Array Name) := do
+      let known ← IO.mkRef {}
+      mods.filterM (reaches seen known goal)
+    let (usersA, usersB) := (← users a, ← users b)
+    let (drop, dropped, kept) ←
+      if usersA.isEmpty && usersB.isEmpty then throw e
+      else if usersB.isEmpty || (!usersA.isEmpty && usersA.size ≤ usersB.size) then
+        pure (usersA, a, b)
+      else pure (usersB, b, a)
+    let note := s!"{drop.size} modules that use {dropped} are left out: it cannot be loaded \
+      together with {kept}, which more of the project uses"
+    importLoadable built (drop.foldl (·.insert ·) without) (said.push note)
 
 def load : IO Ctx := do
   let sysroot ← findSysroot
@@ -376,11 +419,12 @@ def load : IO Ctx := do
     throw <| IO.userError
       "no built modules found: run `lake build` first, and run this script through `lake env`"
   roots := roots.qsort (·.toString < ·.toString)
-  let (env, loaded) ← importLoadable roots
+  let (env, loaded, said) ← importLoadable roots
+  for note in said do IO.eprintln s!"lean-atlas: {note}"
   if loaded.size < roots.size then
     let missing := roots.filter (!loaded.contains ·)
-    IO.eprintln s!"lean-atlas: {missing.size} of {roots.size} modules left out, as they or \
-      their imports are not built, or they declare a name another module declares: \
+    IO.eprintln s!"lean-atlas: {missing.size} of {roots.size} modules left out in all, these and any \
+      not built: \
       {missing.extract 0 5}{if missing.size > 5 then " ..." else ""}"
   let mut origins := #[]
   let mut byRoot : Std.HashMap Name Origin := {}
@@ -616,6 +660,17 @@ partial def tree (s : Style) (up : Bool) (depth : Nat) (root : Name) : M String 
   go root "" 0
   return "\n".intercalate (← lines.get).toList
 
+/-- The length of the longest chain of declarations under one, by what each uses. -/
+partial def depthUnder (uses : Std.HashMap Name (Array Name))
+    (depths : IO.Ref (Std.HashMap Name Nat)) (n : Name) : IO Nat := do
+  if let some d := (← depths.get)[n]? then return d
+  depths.modify (·.insert n 0)
+  let mut d := 0
+  for m in uses.getD n #[] do
+    d := max d ((← depthUnder uses depths m) + 1)
+  depths.modify (·.insert n d)
+  return d
+
 /-! ## Commands -/
 
 def answer (request : Json) : M Json := do
@@ -635,12 +690,21 @@ def answer (request : Json) : M Json := do
       if project && !isDetail env n && !isTypeAux env n then acc.push n else acc
     let names ← names.filterM fun n => return (← rangeOf n).isSome
     let usedBy ← usedByIndex
+    -- How long the longest chain of the project's declarations under each one is.
+    let mut uses : Std.HashMap Name (Array Name) := {}
+    for (used, users) in usedBy do
+      for user in users do
+        uses := uses.alter user fun l => some ((l.getD #[]).push used)
+    let depths ← IO.mkRef ({} : Std.HashMap Name Nat)
+    for n in names do discard <| depthUnder uses depths n
+    let depths ← depths.get
     (Json.arr <$> ·) <| (names.qsort fun a b => displayName a < displayName b).mapM fun n => do
       let uses := match env.find? n with
         | some ci => resolve env n (usedConstants ci)
         | none => {}
       return (← summary n).mergeObj <| Json.mkObj [
         ("users", ((usedBy.getD n {}).toArray.size : Nat)),
+        ("depth", depths.getD n 0),
         ("sorryHere", uses.contains ``sorryAx)]
   | "list" =>
     let asked ← IO.ofExcept (request.getObjValAs? String "module")

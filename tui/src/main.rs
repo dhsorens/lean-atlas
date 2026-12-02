@@ -75,6 +75,12 @@ impl Server {
             let said = notes.lock().unwrap().join("\n");
             return Err(if said.is_empty() { "the Lean script stopped".into() } else { said });
         }
+        if serde_json::from_str::<Value>(&first).is_err() {
+            // Not the greeting: Lean could not run the script, and says why on this channel.
+            let mut rest = String::new();
+            let _ = std::io::Read::read_to_string(&mut stdout, &mut rest);
+            return Err(format!("the Lean script did not start:\n{first}{rest}"));
+        }
         Ok(Server { child, stdin, stdout, notes, next: 0 })
     }
 
@@ -113,6 +119,7 @@ struct Item {
     file: String,
     line: u64,
     users: u64,
+    depth: u64,
     sorry: bool,
 }
 
@@ -132,6 +139,7 @@ fn item(v: &Value) -> Item {
         file: text(v, "file"),
         line: v.get("selectionLine").and_then(Value::as_u64).unwrap_or(0),
         users: v.get("users").and_then(Value::as_u64).unwrap_or(0),
+        depth: v.get("depth").and_then(Value::as_u64).unwrap_or(0),
         sorry: v.get("sorryHere").and_then(Value::as_bool).unwrap_or(false),
     }
 }
@@ -321,8 +329,16 @@ impl App {
 
     /// A file as it is written from the project's directory.
     fn relative(&self, file: &str) -> String {
-        let root = format!("{}/", self.root.display());
-        file.strip_prefix(&root).unwrap_or(file).to_string()
+        let root = self.root.to_string_lossy().to_string();
+        let (root, parts): (Vec<&str>, Vec<&str>) = (root.split('/').collect(), file.split('/').collect());
+        let shared = root.iter().zip(&parts).take_while(|(a, b)| a == b).count();
+        // Beside the project, in a package it takes from a directory: written with `..`.
+        if shared + 3 < root.len() || shared == 0 {
+            return file.to_string();
+        }
+        let mut out = vec![".."; root.len() - shared];
+        out.extend(&parts[shared..]);
+        out.join("/")
     }
 
     fn place(&self, file: &str, line: u64) -> String {
@@ -478,19 +494,21 @@ impl App {
     fn home_panels(&self) -> Vec<Panel> {
         let theorems: Vec<&Item> = self.index.iter().filter(|i| i.kind == "theorem").collect();
 
-        // The theorems nothing else uses, file by file.
+        // The theorems nothing else uses, those with the most under them first.
         let mut top = Panel { title: "Top-level results".into(), ..Panel::default() };
-        top.rows.push(Row::styled("Theorems that nothing else in the project uses.", dim()));
+        top.rows.push(Row::styled(
+            "Theorems that nothing else in the project uses, those that build on the most first.",
+            dim(),
+        ));
+        top.rows.push(Row::styled(
+            "The number is the longest chain of the project's declarations under each.",
+            dim(),
+        ));
+        top.rows.push(Row::blank());
         let mut roots: Vec<&Item> = theorems.iter().copied().filter(|i| i.users == 0).collect();
-        roots.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
-        let mut file = String::new();
+        roots.sort_by(|a, b| b.depth.cmp(&a.depth).then((&a.file, a.line).cmp(&(&b.file, b.line))));
         for it in roots {
-            if it.file != file {
-                file = it.file.clone();
-                top.rows.push(Row::blank());
-                top.rows.push(App::header(self.relative(&file)));
-            }
-            top.rows.push(self.link(it, None));
+            top.rows.push(self.link(it, Some(format!("{:>3} ", it.depth))));
         }
 
         let mut attention = Panel { title: "Needs attention".into(), ..Panel::default() };
