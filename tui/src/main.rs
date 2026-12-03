@@ -7,12 +7,15 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -121,6 +124,11 @@ struct Item {
     users: u64,
     depth: u64,
     sorry: bool,
+    /// For an axiom: the class it falls in, and the name it is judged under.
+    class: String,
+    rule: String,
+    /// The tactic by which the proof rests on compiled code, if it does.
+    compiled: String,
 }
 
 fn text(v: &Value, key: &str) -> String {
@@ -141,6 +149,9 @@ fn item(v: &Value) -> Item {
         users: v.get("users").and_then(Value::as_u64).unwrap_or(0),
         depth: v.get("depth").and_then(Value::as_u64).unwrap_or(0),
         sorry: v.get("sorryHere").and_then(Value::as_bool).unwrap_or(false),
+        class: text(v, "axiomClass"),
+        rule: text(v, "rule"),
+        compiled: text(v, "compiled"),
     }
 }
 
@@ -181,6 +192,357 @@ fn bold() -> Style {
 }
 
 // ---------------------------------------------------------------------------------------
+// Axioms: which of them the reader accepts
+
+/// In the order they are listed: what needs a look comes first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Verdict {
+    Rejected,
+    Unreviewed,
+    Accepted,
+}
+
+impl Verdict {
+    fn mark(self) -> &'static str {
+        match self {
+            Verdict::Rejected => "✗ ",
+            Verdict::Unreviewed => "? ",
+            Verdict::Accepted => "✓ ",
+        }
+    }
+
+    fn words(self) -> &'static str {
+        match self {
+            Verdict::Rejected => "not accepted",
+            Verdict::Unreviewed => "not reviewed",
+            Verdict::Accepted => "accepted",
+        }
+    }
+
+    fn style(self) -> Style {
+        Style::new().fg(match self {
+            Verdict::Rejected => Color::Red,
+            Verdict::Unreviewed => Color::Yellow,
+            Verdict::Accepted => Color::Green,
+        })
+    }
+}
+
+/// The reader's choices, kept in a file of their own so that they hold in every session.
+/// Lean's axioms and the tactics are judged once for all projects; a project's own axioms
+/// are filed under its directory.
+struct Policy {
+    path: PathBuf,
+    project: String,
+    choices: Value,
+    /// Why the file could not be read; it is then left as it is.
+    broken: Option<String>,
+}
+
+fn as_object(v: &mut Value) -> &mut serde_json::Map<String, Value> {
+    if !v.is_object() {
+        *v = json!({});
+    }
+    v.as_object_mut().unwrap()
+}
+
+impl Policy {
+    fn load(root: &Path) -> Policy {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        let path = std::env::var("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(home).join(".config"))
+            .join("lean-atlas")
+            .join("axioms.json");
+        let (choices, broken) = match std::fs::read_to_string(&path) {
+            // Not there until the first choice is made.
+            Err(_) => (json!({}), None),
+            Ok(written) => match serde_json::from_str::<Value>(&written) {
+                Ok(v) if v.is_object() => (v, None),
+                Ok(_) => (json!({}), Some("it is not a JSON object".to_string())),
+                Err(e) => (json!({}), Some(e.to_string())),
+            },
+        };
+        Policy { path, project: root.to_string_lossy().to_string(), choices, broken }
+    }
+
+    /// What the reader chose, if they did.
+    fn chosen(&self, rule: &str, class: &str) -> Option<bool> {
+        let scope = if class == "project" {
+            &self.choices["projects"][self.project.as_str()]
+        } else {
+            &self.choices
+        };
+        let has = |key: &str| list(scope, key).iter().any(|v| v.as_str() == Some(rule));
+        if has("rejected") {
+            Some(false)
+        } else if has("accepted") {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    /// Lean's three standard axioms are accepted, `sorry` and compiled code are not, and
+    /// the rest wait for the reader.
+    fn verdict(&self, rule: &str, class: &str) -> Verdict {
+        match (self.chosen(rule, class), class) {
+            (Some(true), _) => Verdict::Accepted,
+            (Some(false), _) => Verdict::Rejected,
+            (None, "standard") => Verdict::Accepted,
+            (None, "sorry" | "compiled") => Verdict::Rejected,
+            (None, _) => Verdict::Unreviewed,
+        }
+    }
+
+    /// Records a choice, or with `None` takes it back, and writes the file.
+    fn choose(&mut self, rule: &str, class: &str, choice: Option<bool>) -> Result<(), String> {
+        if let Some(why) = &self.broken {
+            return Err(format!("nothing saved: {} cannot be read ({why})", self.place()));
+        }
+        let mut scope = as_object(&mut self.choices);
+        if class == "project" {
+            scope = as_object(scope.entry("projects").or_insert_with(|| json!({})));
+            scope = as_object(scope.entry(self.project.as_str()).or_insert_with(|| json!({})));
+        }
+        for (key, means) in [("accepted", true), ("rejected", false)] {
+            let entry = scope.entry(key).or_insert_with(|| json!([]));
+            if !entry.is_array() {
+                *entry = json!([]);
+            }
+            let names = entry.as_array_mut().unwrap();
+            names.retain(|v| v.as_str() != Some(rule));
+            if choice == Some(means) {
+                names.push(json!(rule));
+            }
+        }
+        let wrote = self
+            .path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|_| std::fs::write(&self.path, format!("{:#}\n", self.choices)));
+        wrote.map_err(|e| format!("nothing saved: {}: {e}", self.place()))
+    }
+
+    /// The file, as it is written from the home directory.
+    fn place(&self) -> String {
+        let path = self.path.to_string_lossy().to_string();
+        match std::env::var("HOME") {
+            Ok(home) if path.starts_with(&format!("{home}/")) => format!("~{}", &path[home.len()..]),
+            _ => path,
+        }
+    }
+}
+
+/// Text cut to a width, with a mark where it was cut.
+fn clip(s: &str, width: usize) -> String {
+    if s.chars().count() <= width {
+        return s.to_string();
+    }
+    let mut cut: String = s.chars().take(width.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
+}
+
+/// An axiom in a line: what Lean's own say, and for another its note, or failing that its
+/// statement.
+fn gist(axiom: &Value) -> String {
+    let squeeze = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let statement = squeeze(&text(axiom, "statement"));
+    let note = squeeze(text(axiom, "doc").split("\n\n").next().unwrap_or(""));
+    if text(axiom, "axiomClass") == "compiled" && text(axiom, "rule") != text(axiom, "name") {
+        format!("{} had compiled code decide: {statement}", text(axiom, "rule"))
+    } else if !text(axiom, "about").is_empty() {
+        text(axiom, "about")
+    } else if !note.is_empty() {
+        note
+    } else {
+        statement
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The chat: questions to Claude about what is on screen
+
+/// What Claude is told about where its answers go.
+const CHAT_BRIEF: &str = "You are answering inside Lean Atlas, a terminal app for exploring the \
+proofs of a Lean 4 project. The reader has an overview or one declaration on screen; each \
+<on-screen> block describes it, and the latest one is what they see now. Your answer appears \
+in a small pane of plain text about fifty columns wide: answer briefly and in plain prose, \
+with no Markdown headings, tables or bold, and put Lean code on lines of its own. You may \
+read the project's files. You cannot change files from here: if asked to, say what you would \
+change.";
+
+/// Where the chat sits.
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Right,
+    Left,
+    Bottom,
+}
+
+#[derive(PartialEq)]
+enum Voice {
+    Reader,
+    Claude,
+    Note,
+}
+
+/// What comes back while Claude answers.
+enum Heard {
+    Session(String),
+    Text(String),
+    Doing(String),
+    Failed(String),
+    End,
+}
+
+/// An answer on its way.
+struct Reply {
+    child: Child,
+    heard: Receiver<Heard>,
+    errors: Option<JoinHandle<String>>,
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Chat {
+    open: bool,
+    /// Whether the keys go to the chat.
+    focused: bool,
+    side: Side,
+    said: Vec<(Voice, String)>,
+    input: String,
+    /// Lines scrolled up from the end.
+    up: usize,
+    /// Where it was last drawn.
+    area: Rect,
+    hits: Vec<(u16, u16, Action)>,
+    /// The conversation, as Claude names it, to carry on with.
+    session: Option<String>,
+    reply: Option<Reply>,
+    doing: String,
+    /// The screen as Claude was last told of it.
+    told: String,
+}
+
+impl Chat {
+    fn new() -> Chat {
+        Chat {
+            open: false,
+            focused: false,
+            side: Side::Right,
+            said: Vec::new(),
+            input: String::new(),
+            up: 0,
+            area: Rect::default(),
+            hits: Vec::new(),
+            session: None,
+            reply: None,
+            doing: String::new(),
+            told: String::new(),
+        }
+    }
+
+    fn contains(&self, x: u16, y: u16) -> bool {
+        let a = self.area;
+        self.open && x >= a.x && x < a.x + a.width && y >= a.y && y < a.y + a.height
+    }
+}
+
+/// Reads Claude's stream of events, one JSON object per line, and passes on what matters.
+fn listen(out: ChildStdout, to: Sender<Heard>) {
+    let mut spoke = false;
+    for line in BufReader::new(out).lines().map_while(Result::ok) {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        match v["type"].as_str() {
+            Some("system") if v["subtype"] == "init" => {
+                let _ = to.send(Heard::Session(text(&v, "session_id")));
+            }
+            Some("stream_event") => {
+                let e = &v["event"];
+                match e["type"].as_str() {
+                    Some("content_block_delta") if e["delta"]["type"] == "text_delta" => {
+                        spoke = true;
+                        let _ = to.send(Heard::Text(text(&e["delta"], "text")));
+                    }
+                    // What is said after looking something up starts a paragraph.
+                    Some("content_block_start") if spoke && e["content_block"]["type"] == "text" => {
+                        let _ = to.send(Heard::Text("\n\n".into()));
+                    }
+                    _ => {}
+                }
+            }
+            Some("assistant") => {
+                for block in list(&v["message"], "content") {
+                    if block["type"] != "tool_use" {
+                        continue;
+                    }
+                    let input = &block["input"];
+                    let doing = match block["name"].as_str() {
+                        Some("Read") => {
+                            let file = text(input, "file_path");
+                            format!("reading {}", file.rsplit('/').next().unwrap_or(&file))
+                        }
+                        Some("Grep") => format!("searching for {}", text(input, "pattern")),
+                        Some("Glob") => format!("looking for {}", text(input, "pattern")),
+                        other => other.unwrap_or("working").to_string(),
+                    };
+                    let _ = to.send(Heard::Doing(doing));
+                }
+            }
+            Some("result") => {
+                if v["is_error"].as_bool().unwrap_or(false) {
+                    let _ = to.send(Heard::Failed(text(&v, "result")));
+                } else if !spoke {
+                    let _ = to.send(Heard::Text(text(&v, "result")));
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = to.send(Heard::End);
+}
+
+/// Text set in lines no wider than `width`, keeping its own line breaks and indentation.
+fn wrap_as_written(s: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut lines = Vec::new();
+    for written in s.lines() {
+        let indent: String = written.chars().take_while(|c| *c == ' ').take(width / 2).collect();
+        let mut line = indent.clone();
+        let mut empty = true;
+        for word in written.split_whitespace() {
+            let mut word: Vec<char> = word.chars().collect();
+            loop {
+                let used = line.chars().count();
+                if used + word.len() + usize::from(!empty) <= width {
+                    if !empty {
+                        line.push(' ');
+                    }
+                    line.extend(word);
+                    empty = false;
+                    break;
+                }
+                if empty {
+                    // Too long for a line of its own: broken where the line ends.
+                    line.extend(word.drain(..width - used));
+                }
+                lines.push(std::mem::replace(&mut line, indent.clone()));
+                empty = true;
+            }
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+// ---------------------------------------------------------------------------------------
 // The screen: panels of rows, some of which do something when chosen
 
 #[derive(Clone)]
@@ -193,6 +555,10 @@ enum Action {
     SearchFile(String),
     Editor,
     ToggleOutside,
+    /// Accept or reject an axiom, or with `None` go back to the default.
+    Judge(Option<bool>),
+    ChatToggle,
+    ChatMove,
     Quit,
 }
 
@@ -248,6 +614,8 @@ struct App {
     focus: (usize, usize),
     size: (u16, u16),
     header_hits: Vec<(u16, u16, Action)>,
+    chat: Chat,
+    policy: Policy,
     status: String,
     quit: bool,
 }
@@ -298,6 +666,7 @@ impl App {
     fn new(server: Server, root: PathBuf) -> Result<App, String> {
         let mut app = App {
             server,
+            policy: Policy::load(&root),
             root,
             index: Vec::new(),
             by_name: HashMap::new(),
@@ -310,6 +679,7 @@ impl App {
             focus: (0, 0),
             size: (120, 40),
             header_hits: Vec::new(),
+            chat: Chat::new(),
             status: String::new(),
             quit: false,
         };
@@ -359,26 +729,50 @@ impl App {
         Rect::new(0, 2, self.size.0, self.size.1.saturating_sub(3))
     }
 
-    fn areas(&self) -> Vec<Rect> {
-        let body = self.body();
-        match self.view() {
+    /// Where the panels go, and the chat when it is open.
+    fn layout(&self) -> (Vec<Rect>, Option<Rect>) {
+        let mut body = self.body();
+        let side = self.chat.open.then_some(self.chat.side);
+        let height = |within: Rect| Constraint::Length((within.height * 2 / 5).max(8));
+        let mut chat = None;
+        if side == Some(Side::Bottom) {
+            let [top, bottom] = Layout::vertical([Constraint::Fill(1), height(body)]).areas(body);
+            body = top;
+            chat = Some(bottom);
+        }
+        let share = if matches!(self.view(), View::Home) { 50 } else { 58 };
+        let [mut left, mut right] =
+            Layout::horizontal([Constraint::Percentage(share), Constraint::Fill(1)]).areas(body);
+        let search = matches!(self.view(), View::Search { .. });
+        if matches!(side, Some(Side::Right | Side::Left)) {
+            let column = if side == Some(Side::Right) { &mut right } else { &mut left };
+            if search {
+                // One list: it keeps the other column, and the chat has this one.
+                chat = Some(*column);
+            } else {
+                let [top, bottom] =
+                    Layout::vertical([Constraint::Fill(1), height(*column)]).areas(*column);
+                *column = top;
+                chat = Some(bottom);
+            }
+        }
+        let panels = match self.view() {
             View::Home => {
-                let [left, right] =
-                    Layout::horizontal([Constraint::Percentage(50), Constraint::Fill(1)])
-                        .areas(body);
                 let [a, b, c] = Layout::vertical([Constraint::Fill(1); 3]).areas(right);
                 vec![left, a, b, c]
             }
-            View::Search { .. } => vec![body],
+            View::Search { .. } => match side {
+                Some(Side::Right) => vec![left],
+                Some(Side::Left) => vec![right],
+                _ => vec![body],
+            },
             View::Decl(_) => {
-                let [left, right] =
-                    Layout::horizontal([Constraint::Percentage(58), Constraint::Fill(1)])
-                        .areas(body);
                 let [top, bottom] =
                     Layout::vertical([Constraint::Fill(2), Constraint::Fill(1)]).areas(right);
                 vec![left, top, bottom]
             }
-        }
+        };
+        (panels, chat)
     }
 
     /// The width a statement is set in.
@@ -465,11 +859,21 @@ impl App {
         if let Some(prefix) = prefix {
             spans.push((prefix, dim()));
         }
-        spans.push((tag(&it.kind).to_string(), kind_style(&it.kind)));
+        if it.kind == "axiom" {
+            let verdict = self.policy.verdict(&it.rule, &it.class);
+            spans.push((verdict.mark().into(), verdict.style()));
+            spans.push((tag(&it.kind).to_string(), verdict.style()));
+        } else {
+            spans.push((tag(&it.kind).to_string(), kind_style(&it.kind)));
+        }
         spans.push((format!(" {}", it.name), Style::new()));
         let known = self.by_name.get(&it.name).map(|&i| &self.index[i]);
         if known.is_some_and(|k| k.sorry) {
             spans.push(("  sorry".into(), Style::new().fg(Color::Red).add_modifier(Modifier::BOLD)));
+        }
+        if let Some(by) = known.map(|k| &k.compiled).filter(|by| !by.is_empty()) {
+            let verdict = self.policy.verdict(by, "compiled");
+            spans.push((format!("  {by}"), verdict.style().add_modifier(Modifier::BOLD)));
         }
         spans.push((format!("  {}", self.place(&it.file, it.line)), dim()));
         Row { spans, action: Some(Action::Open(it.id.clone())) }
@@ -513,13 +917,30 @@ impl App {
 
         let mut attention = Panel { title: "Needs attention".into(), ..Panel::default() };
         let sorries: Vec<&Item> = self.index.iter().filter(|i| i.sorry).collect();
-        let axioms: Vec<&Item> = self.index.iter().filter(|i| i.kind == "axiom").collect();
-        if sorries.is_empty() && axioms.is_empty() {
-            attention.rows.push(Row::plain("Nothing: no sorry, and no axioms of the project's own."));
+        let compiled: Vec<&Item> = self
+            .index
+            .iter()
+            .filter(|i| !i.compiled.is_empty())
+            .filter(|i| self.policy.verdict(&i.compiled, "compiled") != Verdict::Accepted)
+            .collect();
+        let mut axioms: Vec<&Item> = self.index.iter().filter(|i| i.kind == "axiom").collect();
+        axioms.sort_by_key(|i| self.policy.verdict(&i.rule, &i.class));
+        if sorries.is_empty() && compiled.is_empty() && axioms.is_empty() {
+            attention.rows.push(Row::plain(
+                "Nothing: no sorry, no proof by compiled code, and no axioms of the project's own.",
+            ));
         }
         if !sorries.is_empty() {
             attention.rows.push(App::header(format!("Proofs with sorry ({})", sorries.len())));
             attention.rows.extend(sorries.iter().map(|it| self.link(it, None)));
+            attention.rows.push(Row::blank());
+        }
+        if !compiled.is_empty() {
+            attention.rows.push(App::header(format!(
+                "Proofs the kernel did not check: by compiled code ({})",
+                compiled.len()
+            )));
+            attention.rows.extend(compiled.iter().map(|it| self.link(it, None)));
             attention.rows.push(Row::blank());
         }
         if !axioms.is_empty() {
@@ -626,6 +1047,41 @@ impl App {
             rows.push(Row::styled("Something this proof uses contains sorry.", red));
         }
         let width = self.statement_width();
+        if kind == "axiom" {
+            let (rule, class) = (text(d, "rule"), text(d, "axiomClass"));
+            let verdict = self.policy.verdict(&rule, &class);
+            let chosen = self.policy.chosen(&rule, &class).is_some();
+            let mut words = verdict.words().to_string();
+            words[..1].make_ascii_uppercase();
+            rows.push(Row::blank());
+            rows.push(Row {
+                spans: vec![
+                    (format!("{}{words}", verdict.mark()), verdict.style().add_modifier(Modifier::BOLD)),
+                    (if chosen { "  your choice" } else { "  by default" }.into(), dim()),
+                ],
+                action: None,
+            });
+            if rule != text(d, "name") {
+                let scope = format!("Judged together with everything else {rule} states.");
+                rows.extend(wrap(&scope, width).into_iter().map(|l| Row::styled(l, dim())));
+            }
+            let choices = [
+                (verdict != Verdict::Accepted, "  accept (y)", Some(true)),
+                (verdict != Verdict::Rejected, "  reject (n)", Some(false)),
+                (chosen, "  back to the default (u)", None),
+            ];
+            for (_, label, choice) in choices.into_iter().filter(|c| c.0) {
+                rows.push(Row {
+                    spans: vec![(label.into(), Style::new().fg(Color::Cyan))],
+                    action: Some(Action::Judge(choice)),
+                });
+            }
+            let about = text(d, "about");
+            if !about.is_empty() {
+                rows.push(Row::blank());
+                rows.extend(wrap(&about, width).into_iter().map(Row::plain));
+            }
+        }
         if let Some(doc) = d["doc"].as_str() {
             rows.push(Row::blank());
             rows.extend(wrap(doc.trim(), width).into_iter().map(|l| Row::styled(l, dim())));
@@ -703,9 +1159,44 @@ impl App {
                 .map(item)
                 .collect()
         };
-        let axioms = list(d, "axiomDeps");
-        let own: Vec<Item> = axioms.iter().filter(project).map(item).collect();
-        let lean: Vec<String> = axioms.iter().filter(|a| !project(a)).map(|a| text(a, "name")).collect();
+        // The axioms it rests on, each opening as any declaration does. Those not accepted
+        // come first, with what they say; the accepted go last, a line each.
+        let room = self.layout().0.get(1).map_or(40, |r| r.width as usize).saturating_sub(2);
+        let mut axioms: Vec<(Verdict, &Value)> = list(d, "axiomDeps")
+            .iter()
+            // An axiom rests on itself, which need not be said.
+            .filter(|a| a["id"] != d["id"])
+            .map(|a| (self.policy.verdict(&text(a, "rule"), &text(a, "axiomClass")), a))
+            .collect();
+        axioms.sort_by(|a, b| a.0.cmp(&b.0).then(text(a.1, "name").cmp(&text(b.1, "name"))));
+        let axiom_row = |verdict: Verdict, a: &Value| -> Row {
+            let it = item(a);
+            let mut spans = vec![
+                (verdict.mark().to_string(), verdict.style()),
+                (tag(&it.kind).to_string(), verdict.style()),
+                (format!(" {}", it.name), Style::new()),
+            ];
+            let used = 7 + it.name.chars().count();
+            if verdict == Verdict::Accepted {
+                spans.push((format!("  {}", clip(&gist(a), room.saturating_sub(used + 2))), dim()));
+            } else if it.class == "project" {
+                spans.push((format!("  {}", self.place(&it.file, it.line)), dim()));
+            }
+            Row { spans, action: Some(Action::Open(it.id)) }
+        };
+        let open = axioms.iter().filter(|a| a.0 != Verdict::Accepted).count();
+        if open > 0 {
+            deps.rows.push(App::header(format!("Rests on axioms that are not accepted ({open})")));
+            for (verdict, a) in axioms.iter().filter(|a| a.0 != Verdict::Accepted) {
+                deps.rows.push(axiom_row(*verdict, a));
+                let mut said = wrap(&gist(a), room.saturating_sub(6).max(20));
+                if said.len() > 3 {
+                    said.truncate(3);
+                    said[2].push_str(" …");
+                }
+                deps.rows.extend(said.into_iter().map(|l| Row::styled(format!("      {l}"), dim())));
+            }
+        }
         let group = |deps: &mut Panel, title: &str, items: Vec<Item>| {
             if !items.is_empty() {
                 if !deps.rows.is_empty() {
@@ -715,7 +1206,6 @@ impl App {
                 deps.rows.extend(items.iter().map(|it| self.link(it, None)));
             }
         };
-        group(&mut deps, "Rests on these axioms of the project", own);
         let theorems = proof.iter().filter(project).filter(|v| text(v, "kind") == "theorem").collect();
         group(&mut deps, "Proof uses: theorems", fold(theorems));
         let others = proof
@@ -730,10 +1220,16 @@ impl App {
         if !deps.rows.is_empty() {
             deps.rows.push(Row::blank());
         }
-        if !lean.is_empty() {
-            deps.rows.push(Row::styled(format!("Lean's axioms: {}", lean.join(", ")), dim()));
-        } else if axioms.is_empty() {
-            deps.rows.push(Row::styled("No axioms.", dim()));
+        if axioms.is_empty() {
+            if kind != "axiom" {
+                deps.rows.push(Row::styled("No axioms.", dim()));
+            }
+        } else if open < axioms.len() {
+            deps.rows.push(App::header(format!("Rests on accepted axioms ({})", axioms.len() - open)));
+            for (verdict, a) in axioms.iter().filter(|a| a.0 == Verdict::Accepted) {
+                deps.rows.push(axiom_row(*verdict, a));
+            }
+            deps.rows.push(Row::blank());
         }
         if !outside.is_empty() {
             let label = if self.show_outside { "▾ Hide" } else { "▸ Show" };
@@ -831,6 +1327,323 @@ impl App {
         None
     }
 
+    // -- The chat -------------------------------------------------------------------------
+
+    /// What is on screen, in words, for Claude.
+    fn on_screen(&self) -> String {
+        let names = |items: Vec<String>, most: usize| -> String {
+            let more = items.len().saturating_sub(most);
+            let mut out = items.into_iter().take(most).collect::<Vec<_>>().join(", ");
+            if more > 0 {
+                out.push_str(&format!(", and {more} more"));
+            }
+            out
+        };
+        let of = |vs: &[Value], project: bool| -> Vec<String> {
+            vs.iter()
+                .filter(|v| !project || text(v, "origin") == "project")
+                .map(|v| text(v, "name"))
+                .collect()
+        };
+        let mut out = format!("Project {} at {}\n", self.project(), self.root.display());
+        match self.view() {
+            View::Home => {
+                let pick = |f: &dyn Fn(&Item) -> bool| -> Vec<String> {
+                    self.index.iter().filter(|i| f(i)).map(|i| i.name.clone()).collect()
+                };
+                let mut roots: Vec<&Item> =
+                    self.index.iter().filter(|i| i.kind == "theorem" && i.users == 0).collect();
+                roots.sort_by(|a, b| b.depth.cmp(&a.depth));
+                out.push_str(&format!(
+                    "The reader is on the overview. {} declarations, {} of them theorems.\n",
+                    self.index.len(),
+                    pick(&|i| i.kind == "theorem").len(),
+                ));
+                out.push_str(&format!(
+                    "Top-level results (theorems nothing else uses): {}\n",
+                    names(roots.iter().map(|i| i.name.clone()).collect(), 40)
+                ));
+                out.push_str(&format!("Proofs with sorry: {}\n", names(pick(&|i| i.sorry), 40)));
+                out.push_str(&format!(
+                    "The project's own axioms: {}\n",
+                    names(pick(&|i| i.kind == "axiom"), 40)
+                ));
+            }
+            View::Search { query, kind, file } => {
+                let found = self.matches(query, *kind, file);
+                out.push_str(&format!(
+                    "The reader is searching {} for '{query}', showing {}. {} match: {}\n",
+                    file.as_deref().unwrap_or("the project"),
+                    KINDS[*kind],
+                    found.len(),
+                    names(found.iter().map(|i| i.name.clone()).collect(), 40)
+                ));
+            }
+            View::Decl(_) => match &self.decl {
+                None => out.push_str("The reader opened a declaration that could not be loaded.\n"),
+                Some(d) => {
+                    out.push_str(&format!(
+                        "The reader has this declaration open:\n{} {}\nin {}, lines {} to {}\n",
+                        text(d, "kind"),
+                        text(d, "name"),
+                        text(d, "file"),
+                        d["line"].as_u64().unwrap_or(0),
+                        d["endLine"].as_u64().unwrap_or(0),
+                    ));
+                    if d["sorryHere"].as_bool().unwrap_or(false) {
+                        out.push_str("Its proof contains sorry.\n");
+                    } else if d["sorry"].as_bool().unwrap_or(false) {
+                        out.push_str("Something its proof uses contains sorry.\n");
+                    }
+                    for b in list(d, "binders") {
+                        out.push_str(&format!(
+                            "{} {} : {}\n",
+                            text(b, "kind"),
+                            text(b, "name"),
+                            text(b, "type")
+                        ));
+                    }
+                    out.push_str(&format!("conclusion: {}\n", text(d, "conclusion")));
+                    out.push_str("Source:\n");
+                    for (_, l) in self.source.iter().take(300) {
+                        out.push_str(l);
+                        out.push('\n');
+                    }
+                    if self.source.len() > 300 {
+                        out.push_str(&format!("({} more lines in the file)\n", self.source.len() - 300));
+                    }
+                    let axioms = list(d, "axiomDeps")
+                        .iter()
+                        .map(|a| {
+                            let verdict = self.policy.verdict(&text(a, "rule"), &text(a, "axiomClass"));
+                            format!("{} ({} by the reader)", text(a, "name"), verdict.words())
+                        })
+                        .collect();
+                    let groups = [
+                        ("Axioms it rests on", axioms),
+                        ("Its proof uses, from the project", of(list(d, "proofDeps"), true)),
+                        ("Its statement mentions, from the project", of(list(d, "statementDeps"), true)),
+                        ("Used by", of(list(d, "usedBy"), false)),
+                    ];
+                    for (title, items) in groups {
+                        let listed = if items.is_empty() { "nothing".into() } else { names(items, 80) };
+                        out.push_str(&format!("{title}: {listed}\n"));
+                    }
+                }
+            },
+        }
+        out
+    }
+
+    /// Sends what was typed to Claude, with the screen if it has changed since Claude last
+    /// heard of it.
+    fn ask_claude(&mut self) {
+        let question = self.chat.input.trim().to_string();
+        if question.is_empty() {
+            return;
+        }
+        if self.chat.reply.is_some() {
+            self.status = "Claude is still answering (Esc stops it)".into();
+            return;
+        }
+        let screen = self.on_screen();
+        let prompt = if screen == self.chat.told {
+            question.clone()
+        } else {
+            format!("<on-screen>\n{screen}</on-screen>\n\n{question}")
+        };
+        let program = std::env::var("LEAN_ATLAS_CLAUDE").unwrap_or_else(|_| "claude".into());
+        let mut command = Command::new(&program);
+        command
+            .args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"])
+            .args(["--tools", "Read,Grep,Glob"])
+            .args(["--append-system-prompt", CHAT_BRIEF]);
+        if let Some(session) = &self.chat.session {
+            command.args(["--resume", session]);
+        }
+        let started = command
+            .current_dir(&self.root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        self.chat.up = 0;
+        let mut child = match started {
+            Ok(child) => child,
+            Err(e) => {
+                let note = format!("could not run {program}: {e}");
+                self.chat.said.push((Voice::Note, note));
+                return;
+            }
+        };
+        let (mut stdin, stdout, stderr) =
+            (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        // Written from the side, so a long question cannot hold the screen up.
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(prompt.as_bytes());
+        });
+        let (to, heard) = mpsc::channel();
+        std::thread::spawn(move || listen(stdout, to));
+        let errors = std::thread::spawn(move || {
+            let mut said = String::new();
+            let _ = std::io::Read::read_to_string(&mut BufReader::new(stderr), &mut said);
+            said
+        });
+        self.chat.reply = Some(Reply { child, heard, errors: Some(errors) });
+        self.chat.said.push((Voice::Reader, question));
+        self.chat.input.clear();
+        self.chat.doing.clear();
+        self.chat.told = screen;
+    }
+
+    /// Takes in what Claude has said since the last look.
+    fn hear(&mut self) {
+        let Some(reply) = &self.chat.reply else { return };
+        let heard: Vec<Heard> = reply.heard.try_iter().collect();
+        for h in heard {
+            match h {
+                Heard::Session(session) => self.chat.session = Some(session),
+                Heard::Text(words) => {
+                    self.chat.doing.clear();
+                    match self.chat.said.last_mut() {
+                        Some((Voice::Claude, so_far)) => so_far.push_str(&words),
+                        _ => self.chat.said.push((Voice::Claude, words)),
+                    }
+                }
+                Heard::Doing(doing) => self.chat.doing = doing,
+                Heard::Failed(why) => {
+                    self.chat.said.push((Voice::Note, why));
+                    self.chat.told.clear();
+                }
+                Heard::End => {
+                    let Some(mut reply) = self.chat.reply.take() else { continue };
+                    let _ = reply.child.wait();
+                    let errors = reply.errors.take().and_then(|e| e.join().ok()).unwrap_or_default();
+                    // Nothing came back: Claude's own account of why, if it gave one.
+                    if matches!(self.chat.said.last(), Some((Voice::Reader, _))) {
+                        let why = errors.trim();
+                        let note = if why.is_empty() { "Claude gave no answer." } else { why };
+                        self.chat.said.push((Voice::Note, note.to_string()));
+                        self.chat.told.clear();
+                    }
+                    self.chat.doing.clear();
+                }
+            }
+        }
+    }
+
+    fn stop_reply(&mut self) {
+        if self.chat.reply.take().is_some() {
+            self.chat.said.push((Voice::Note, "stopped".into()));
+            self.chat.doing.clear();
+            self.chat.told.clear();
+        }
+    }
+
+    fn on_chat_key(&mut self, key: KeyEvent) {
+        let chat = &mut self.chat;
+        match key.code {
+            KeyCode::Esc if chat.reply.is_some() => self.stop_reply(),
+            KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab => chat.focused = false,
+            KeyCode::Enter => self.ask_claude(),
+            KeyCode::Backspace => {
+                chat.input.pop();
+            }
+            KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                chat.input.push(c)
+            }
+            KeyCode::Up => chat.up += 1,
+            KeyCode::Down => chat.up = chat.up.saturating_sub(1),
+            KeyCode::PageUp => chat.up += 10,
+            KeyCode::PageDown => chat.up = chat.up.saturating_sub(10),
+            _ => {}
+        }
+    }
+
+    fn draw_chat(&mut self, frame: &mut Frame, rect: Rect) {
+        let chat = &mut self.chat;
+        chat.area = rect;
+        let cyan = Style::new().fg(Color::Cyan);
+        let border = if chat.focused { cyan } else { dim() };
+        let mut block = Block::bordered().border_style(border).title(Span::styled(
+            " Chat with Claude ",
+            if chat.focused { bold() } else { Style::new() },
+        ));
+        // Its own buttons, at the right of its first line.
+        let buttons = [(" move (^P) ", Action::ChatMove), (" close (^T) ", Action::ChatToggle)];
+        let wide: u16 = buttons.iter().map(|(label, _)| label.chars().count() as u16).sum();
+        chat.hits.clear();
+        if rect.width > wide + 24 {
+            let mut x = rect.x + rect.width - 1 - wide;
+            for (label, action) in &buttons {
+                let w = label.chars().count() as u16;
+                chat.hits.push((x, x + w, action.clone()));
+                x += w;
+            }
+            let labels: Vec<Span> = buttons.iter().map(|(label, _)| Span::styled(*label, cyan)).collect();
+            block = block.title_top(Line::from(labels).right_aligned());
+        }
+        let inner = block.inner(rect);
+        let width = inner.width as usize;
+        let room = inner.height.saturating_sub(1) as usize;
+
+        let mut lines: Vec<Line> = Vec::new();
+        if chat.said.is_empty() {
+            let hint = "Ask about what is on screen. Claude is told which declaration you have \
+                        open, and can read the project's files; it cannot change them.";
+            lines.extend(wrap_as_written(hint, width).into_iter().map(|l| Line::styled(l, dim())));
+        }
+        for (voice, words) in &chat.said {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            match voice {
+                Voice::Reader => {
+                    for (i, l) in wrap_as_written(words, width.saturating_sub(2)).into_iter().enumerate() {
+                        let mark = if i == 0 { "› " } else { "  " };
+                        lines.push(Line::from(vec![Span::styled(mark, bold().fg(Color::Cyan)), Span::styled(l, cyan)]));
+                    }
+                }
+                Voice::Claude => {
+                    lines.extend(wrap_as_written(words.trim(), width).into_iter().map(Line::raw));
+                }
+                Voice::Note => {
+                    let yellow = Style::new().fg(Color::Yellow);
+                    lines.extend(wrap_as_written(words.trim(), width).into_iter().map(|l| Line::styled(l, yellow)));
+                }
+            }
+        }
+        if chat.reply.is_some() {
+            let doing = if chat.doing.is_empty() { "thinking" } else { &chat.doing };
+            let shown: String = format!("· {doing} …").chars().take(width).collect();
+            lines.push(Line::styled(shown, dim()));
+        }
+        let most = lines.len().saturating_sub(room);
+        chat.up = chat.up.min(most);
+        if chat.up > 0 {
+            block = block.title_bottom(Span::styled(format!(" ↓ {} more ", chat.up), dim()));
+        }
+        let shown: Vec<Line> = lines.into_iter().skip(most - chat.up).take(room).collect();
+        frame.render_widget(Paragraph::new(shown).block(block), rect);
+
+        // The last line: what is being typed.
+        if inner.height > 0 {
+            let line = if chat.focused || !chat.input.is_empty() {
+                let length = chat.input.chars().count();
+                let tail: String = chat.input.chars().skip(length.saturating_sub(width.saturating_sub(3))).collect();
+                let mut spans = vec![Span::styled("› ", bold().fg(Color::Cyan)), Span::raw(tail)];
+                if chat.focused {
+                    spans.push(Span::styled("█", cyan));
+                }
+                Line::from(spans)
+            } else {
+                Line::styled("› press c, or click here, to ask", dim())
+            };
+            let at = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+            frame.render_widget(Paragraph::new(line), at);
+        }
+    }
+
     // -- Doing things ---------------------------------------------------------------------
 
     fn act(&mut self, action: Action) {
@@ -848,7 +1661,74 @@ impl App {
                 self.show_outside = !self.show_outside;
                 self.rebuild();
             }
+            Action::Judge(choice) => self.judge(choice),
+            Action::ChatToggle => {
+                self.chat.open = !self.chat.open;
+                self.chat.focused = self.chat.open;
+            }
+            Action::ChatMove => {
+                self.chat.side = match (self.chat.open, self.chat.side) {
+                    (false, side) => side,
+                    (true, Side::Right) => Side::Left,
+                    (true, Side::Left) => Side::Bottom,
+                    (true, Side::Bottom) => Side::Right,
+                };
+                self.chat.open = true;
+            }
             Action::Quit => self.quit = true,
+        }
+    }
+
+    /// The axiom the keys judge: the one chosen in a list, or else the one that is open.
+    fn axiom_in_hand(&self) -> Option<Item> {
+        let (p, row) = self.focus;
+        let chosen = self.panels.get(p).and_then(|p| p.rows.get(row)).and_then(|r| r.action.as_ref());
+        if let Some(Action::Open(id)) = chosen {
+            let listed = self
+                .decl
+                .iter()
+                .flat_map(|d| list(d, "axiomDeps"))
+                .find(|a| &a["id"] == id)
+                .map(item)
+                .or_else(|| self.index.iter().find(|i| &i.id == id).cloned());
+            if let Some(it) = listed.filter(|it| it.kind == "axiom") {
+                return Some(it);
+            }
+        }
+        self.decl.as_ref().map(item).filter(|it| it.kind == "axiom")
+    }
+
+    fn judge(&mut self, choice: Option<bool>) {
+        let Some(it) = self.axiom_in_hand() else {
+            self.status = "choose an axiom first".into();
+            return;
+        };
+        self.status = match self.policy.choose(&it.rule, &it.class, choice) {
+            Ok(()) => format!(
+                "{} is {}{} · kept in {}",
+                it.rule,
+                self.policy.verdict(&it.rule, &it.class).words(),
+                if choice.is_none() { ", the default" } else { "" },
+                self.policy.place()
+            ),
+            Err(e) => e,
+        };
+        // The lists are in order of verdict, so the axiom may have moved: the choice stays
+        // on it.
+        let (p, row) = self.focus;
+        let chosen = self.panels.get(p).and_then(|p| p.rows.get(row)).and_then(|r| r.action.clone());
+        self.rebuild();
+        if let (Some(Action::Open(id)), Some(panel)) = (chosen, self.panels.get_mut(p)) {
+            let now = panel.rows.iter().position(|r| matches!(&r.action, Some(Action::Open(i)) if *i == id));
+            if let Some(now) = now {
+                self.focus.1 = now;
+                let height = panel.inner.height.max(1) as usize;
+                if now < panel.scroll {
+                    panel.scroll = now.saturating_sub(1);
+                } else if now >= panel.scroll + height {
+                    panel.scroll = now + 1 - height;
+                }
+            }
         }
     }
 
@@ -879,6 +1759,16 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.quit = true;
             return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('t') => return self.act(Action::ChatToggle),
+                KeyCode::Char('p') => return self.act(Action::ChatMove),
+                _ => {}
+            }
+        }
+        if self.chat.open && self.chat.focused {
+            return self.on_chat_key(key);
         }
         let page = self.panels.get(self.focus.0).map(|p| p.inner.height as isize).unwrap_or(10);
         match key.code {
@@ -919,6 +1809,13 @@ impl App {
             KeyCode::Char('g') => self.act(Action::Home),
             KeyCode::Char('o') => self.act(Action::Editor),
             KeyCode::Char('a') => self.act(Action::ToggleOutside),
+            KeyCode::Char('y') => self.judge(Some(true)),
+            KeyCode::Char('n') => self.judge(Some(false)),
+            KeyCode::Char('u') => self.judge(None),
+            KeyCode::Char('c') => {
+                self.chat.open = true;
+                self.chat.focused = true;
+            }
             KeyCode::Char('j') => self.step(true),
             KeyCode::Char('k') => self.step(false),
             KeyCode::Char(' ') => self.scroll(self.focus.0, page),
@@ -932,6 +1829,25 @@ impl App {
 
     fn on_mouse(&mut self, mouse: MouseEvent) {
         let (x, y) = (mouse.column, mouse.row);
+        if self.chat.contains(x, y) {
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.chat.focused = true;
+                    let on_title = y == self.chat.area.y;
+                    let hit = self.chat.hits.iter().find(|(a, b, _)| on_title && x >= *a && x < *b);
+                    if let Some(action) = hit.map(|h| h.2.clone()) {
+                        self.act(action);
+                    }
+                }
+                MouseEventKind::ScrollUp => self.chat.up += 3,
+                MouseEventKind::ScrollDown => self.chat.up = self.chat.up.saturating_sub(3),
+                _ => {}
+            }
+            return;
+        }
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) && y != 0 {
+            self.chat.focused = false;
+        }
         match mouse.kind {
             MouseEventKind::Moved => {
                 if let Some((p, Some(row))) = self.row_at(x, y) {
@@ -974,6 +1890,9 @@ impl App {
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Press => self.on_key(key),
             Event::Mouse(mouse) => self.on_mouse(mouse),
+            Event::Paste(pasted) if self.chat.open && self.chat.focused => {
+                self.chat.input.extend(pasted.chars().map(|c| if c.is_control() { ' ' } else { c }));
+            }
             Event::Resize(w, h) => {
                 self.size = (w, h);
                 // The statement is set to the width, so it is fetched again.
@@ -1004,6 +1923,7 @@ impl App {
             (" ← Back ", Action::Back),
             (" Forward → ", Action::Forward),
             (" Search (/) ", Action::Search),
+            (" Chat (c) ", Action::ChatToggle),
             (" Quit (q) ", Action::Quit),
         ];
         let mut spans = vec![Span::styled(" Lean Atlas ", bold().fg(Color::Cyan))];
@@ -1076,10 +1996,11 @@ impl App {
         frame.render_widget(Paragraph::new(context), Rect::new(0, 1, area.width, 1));
 
         // The panels.
-        let areas = self.areas();
+        let (areas, chat_area) = self.layout();
         let focus = self.focus;
+        let in_chat = self.chat.open && self.chat.focused;
         for (i, (panel, rect)) in self.panels.iter_mut().zip(areas).enumerate() {
-            let focused = focus.0 == i;
+            let focused = focus.0 == i && !in_chat;
             let border = if focused { Style::new().fg(Color::Cyan) } else { dim() };
             let mut block = Block::bordered()
                 .border_style(border)
@@ -1113,16 +2034,23 @@ impl App {
             frame.render_widget(Paragraph::new(lines).block(block), rect);
         }
 
+        if let Some(rect) = chat_area {
+            self.draw_chat(frame, rect);
+        }
+
         // The last line: the keys, and what was last said.
         let keys = match self.view() {
-            View::Search { .. } => " type to filter · ↑↓ choose · Enter open · Tab kind · Esc back",
-            View::Decl(_) => " click or ↑↓ Enter: open · Tab: panel · ←/→: back/forward · o: editor · a: outside · /: search · q: quit",
-            View::Home => " click or ↑↓ Enter: open · Tab: panel · /: search · q: quit",
+            _ if in_chat => " Enter: send · Esc: back to the proofs · ↑↓: scroll · ^P: move the chat · ^T: close it",
+            View::Search { .. } => " type to filter · ↑↓ choose · Enter open · Tab kind · Esc back · ^T chat",
+            View::Decl(_) => " click or ↑↓ Enter: open · Tab: panel · ←/→: back/forward · o: editor · a: outside · y/n/u: judge an axiom · /: search · c: chat · q: quit",
+            View::Home => " click or ↑↓ Enter: open · Tab: panel · y/n/u: judge an axiom · /: search · c: chat · q: quit",
         };
-        let mut footer = vec![Span::styled(keys, dim())];
+        // What was last said comes first: the keys can fill the line.
+        let mut footer = Vec::new();
         if !self.status.is_empty() {
-            footer.push(Span::styled(format!("   {}", self.status), Style::new().fg(Color::Yellow)));
+            footer.push(Span::styled(format!(" {}  ", self.status), Style::new().fg(Color::Yellow)));
         }
+        footer.push(Span::styled(keys, dim()));
         frame.render_widget(
             Paragraph::new(Line::from(footer)),
             Rect::new(0, area.height.saturating_sub(1), area.width, 1),
@@ -1173,6 +2101,18 @@ fn snapshot(app: &mut App, size: &str, steps: &[String]) -> Result<(), String> {
                 })]
             }
             Some(("type", s)) => s.chars().map(|c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))).collect(),
+            Some(("wait", "chat")) => {
+                // Until Claude has answered.
+                while app.chat.reply.is_some() {
+                    std::thread::sleep(Duration::from_millis(50));
+                    app.hear();
+                }
+                Vec::new()
+            }
+            Some(("key", name)) if name.starts_with("ctrl-") => {
+                let c = name.chars().nth(5).ok_or("key")?;
+                vec![Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))]
+            }
             Some(("key", name)) => {
                 let code = match name {
                     "down" => KeyCode::Down,
@@ -1230,7 +2170,7 @@ fn run() -> Result<(), String> {
     }
 
     let mut terminal = ratatui::init();
-    let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
     if let Ok(size) = terminal.size() {
         app.size = (size.width, size.height);
     }
@@ -1239,15 +2179,21 @@ fn run() -> Result<(), String> {
         if let Err(e) = terminal.draw(|f| app.draw(f)) {
             break Err(e.to_string());
         }
-        match event::read() {
-            Ok(event) => app.on_event(event),
-            Err(e) => break Err(e.to_string()),
+        // While Claude answers, the screen keeps up with it between the reader's events.
+        let waiting = app.chat.reply.is_some();
+        let ready = !waiting || event::poll(Duration::from_millis(80)).unwrap_or(true);
+        if ready {
+            match event::read() {
+                Ok(event) => app.on_event(event),
+                Err(e) => break Err(e.to_string()),
+            }
         }
+        app.hear();
         if app.quit {
             break Ok(());
         }
     };
-    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableMouseCapture);
     ratatui::restore();
     result
 }

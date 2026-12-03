@@ -177,6 +177,81 @@ partial def resolve (env : Environment) (self : Name) (seed : Array Name) : Name
         else go todo seen (if n == self then out else out.insert n)
   go seed.toList {} {}
 
+/-! ## Axioms -/
+
+/-- The tactic that had a statement taken as an axiom on the word of compiled code: the
+`native_decide` of `foo._native.native_decide.ax_1_1`. -/
+def nativeTactic? (n : Name) : Option String :=
+  go n.components
+where
+  go : List Name → Option String
+    | .str _ "_native" :: .str _ tactic :: _ => some tactic
+    | _ :: rest => go rest
+    | [] => none
+
+/-- Lean's axioms that say compiled code is to be believed. Before each tactic stated an
+axiom of its own, `native_decide` and `bv_decide` both rested on these. -/
+def compilerAxioms : List Name := [`Lean.ofReduceBool, `Lean.ofReduceNat, `Lean.trustCompiler]
+
+/-- The tactic by which a declaration's own proof rests on compiled code, if it does; the
+axiom, where the tactic cannot be told. -/
+partial def compiledBy (env : Environment) (ci : ConstantInfo) : Option String :=
+  let rec go (todo : List Name) (seen : NameSet) (found : Option String) : Option String :=
+    match todo with
+    | [] => found
+    | n :: todo =>
+      if seen.contains n then go todo seen found
+      else
+        let seen := seen.insert n
+        let last := match n with
+          | .str _ s => s
+          | _ => ""
+        if compilerAxioms.contains n then go todo seen (found <|> some n.toString)
+        else if !isDetail env n then go todo seen found
+        else if (nativeTactic? n).isSome then nativeTactic? n
+        -- What the two tactics left behind when they shared Lean's axioms.
+        else if last.startsWith "_nativeDecide" then some "native_decide"
+        else if last.startsWith "_reflection_def" || last.startsWith "_cert_def" then
+          some "bv_decide"
+        else match env.find? n with
+          | some d => go ((usedConstants d).toList ++ todo) seen found
+          | none => go todo seen found
+  go (usedConstants ci).toList {} none
+
+private def unchecked : String :=
+  "The kernel, which checks every other proof, does not check the computation: the result \
+   is as sound as the compiler and every `@[implemented_by]` and `@[extern]` function the \
+   code runs."
+
+/-- What Lean's own axioms say, in words. -/
+def aboutAxiom (n : Name) : Option String :=
+  if n == ``propext then some
+    "Propositional extensionality: two propositions that each imply the other are equal. \
+     One of Lean's three standard axioms."
+  else if n == ``Classical.choice then some
+    "The axiom of choice: from a proof that a type has an element, an element of it. The \
+     law of the excluded middle and proof by contradiction follow from it. One of Lean's \
+     three standard axioms."
+  else if n == ``Quot.sound then some
+    "Soundness of quotients: two elements that are related are equal in the quotient. One \
+     of Lean's three standard axioms."
+  else if n == ``sorryAx then some
+    "What `sorry` stands for. It proves any statement, so a result that rests on it is not \
+     proved."
+  else if compilerAxioms.contains n then some <|
+    "Trust in the compiler: what compiled code computes is taken as the value of the term. \
+     `native_decide` and `bv_decide` rest on it in older versions of Lean. " ++ unchecked
+  else match nativeTactic? n with
+    | some "native_decide" => some <|
+      "Stated by `native_decide`: the statement was decided by compiling the decision \
+       procedure and running it. " ++ unchecked
+    | some "bv_decide" => some <|
+      "Stated by `bv_decide`: a SAT solver found the proof, and its certificate was checked \
+       by compiled code. " ++ unchecked
+    | some tactic => some <|
+      s!"Stated by `{tactic}`, on the word of compiled code. " ++ unchecked
+    | none => none
+
 /-! ## Describing a declaration -/
 
 def kindOf (env : Environment) (ci : ConstantInfo) : String :=
@@ -200,6 +275,20 @@ def summary (n : Name) : M Json := do
   let mut fields : List (String × Json) := [("id", nameToId n), ("name", displayName n)]
   if let some ci := env.find? n then
     fields := fields ++ [("kind", Json.str (kindOf env ci))]
+    if ci matches .axiomInfo _ then
+      -- The class an axiom falls in, and the name it is judged under: its own, or for
+      -- what a tactic stated, the tactic's.
+      let project := (← moduleOf n).any (·.2.kind == "project")
+      let (cls, rule) :=
+        if n == ``sorryAx then ("sorry", displayName n)
+        else if [``propext, ``Classical.choice, ``Quot.sound].contains n then
+          ("standard", displayName n)
+        else if compilerAxioms.contains n then ("compiled", displayName n)
+        else match nativeTactic? n with
+          | some tactic => ("compiled", tactic)
+          | none => (if project then "project" else "other", displayName n)
+      fields := fields ++ [("axiomClass", Json.str cls), ("rule", Json.str rule)]
+      if let some about := aboutAxiom n then fields := fields ++ [("about", Json.str about)]
   if let some (mod, origin) ← moduleOf n then
     fields := fields ++ [("module", toJson mod), ("origin", Json.str origin.kind)]
     if let some pkg := origin.package then fields := fields ++ [("package", Json.str pkg)]
@@ -267,6 +356,16 @@ def usedByIndex : M (Std.HashMap Name NameSet) := do
   ctx.usedBy.set (some index)
   return index
 
+/-- An axiom as it appears under what rests on it: with what it states. -/
+def axiomEntry (n : Name) : M Json := do
+  let env := (← read).env
+  let base ← summary n
+  let some ci := env.find? n | return base
+  let statement ← runMeta (pp ci.type 200) (privateToUserName n).getPrefix
+  return base.mergeObj <| Json.mkObj [
+    ("statement", statement),
+    ("doc", match ← findDocString? env n with | some d => Json.str d | none => Json.null)]
+
 def describe (n : Name) (width : Nat := 100) : M Json := do
   let env := (← read).env
   let some ci := env.find? n | throw <| IO.userError s!"unknown declaration '{n}'"
@@ -283,7 +382,7 @@ def describe (n : Name) (width : Nat := 100) : M Json := do
     ("binders", Json.arr binders),
     ("conclusion", conclusion),
     ("axioms", toJson (axioms.map displayName)),
-    ("axiomDeps", Json.arr (← (axioms.filter (· != ``sorryAx)).mapM summary)),
+    ("axiomDeps", Json.arr (← axioms.mapM axiomEntry)),
     ("sorry", axioms.contains ``sorryAx),
     ("sorryHere", (usedConstants ci).contains ``sorryAx ||
       (resolve env n (usedConstants ci)).contains ``sorryAx),
@@ -702,10 +801,14 @@ def answer (request : Json) : M Json := do
       let uses := match env.find? n with
         | some ci => resolve env n (usedConstants ci)
         | none => {}
+      let compiled : Json := match (env.find? n).bind (compiledBy env) with
+        | some tactic => Json.str tactic
+        | none => Json.null
       return (← summary n).mergeObj <| Json.mkObj [
         ("users", ((usedBy.getD n {}).toArray.size : Nat)),
         ("depth", depths.getD n 0),
-        ("sorryHere", uses.contains ``sorryAx)]
+        ("sorryHere", uses.contains ``sorryAx),
+        ("compiled", compiled)]
   | "list" =>
     let asked ← IO.ofExcept (request.getObjValAs? String "module")
     let mod ← if asked.endsWith ".lean" then moduleOfFile asked else pure asked.toName
