@@ -1947,11 +1947,15 @@ impl App {
                 let mut files: Vec<&String> = self.index.iter().map(|i| &i.file).collect();
                 files.sort();
                 files.dedup();
+                // The Lean the project is pinned to, as its `lean-toolchain` names it.
+                let lean = std::fs::read_to_string(self.root.join("lean-toolchain")).unwrap_or_default();
+                let lean = lean.trim().rsplit(':').next().unwrap_or("").to_string();
+                let lean = if lean.is_empty() { String::new() } else { format!(" Lean {lean} ·") };
                 Line::from(vec![
                     Span::styled(format!(" {} ", self.project()), bold()),
                     Span::styled(
                         format!(
-                            " {} files · {} theorems · {} definitions · {} axioms · {} with sorry",
+                            "{lean} {} files · {} theorems · {} definitions · {} axioms · {} with sorry",
                             files.len(),
                             count(&|i| i.kind == "theorem"),
                             count(&|i| matches!(i.kind.as_str(), "def" | "instance" | "opaque")),
