@@ -464,8 +464,16 @@ def loadable (built : Array Name) (info : ProjectInfo) (without : NameSet) : Arr
         changed := true
   return built.filter (good.contains ·)
 
+/-- The text between the first and the last `'` of `s`, as a name. The name itself can end in
+`'`: the message for `foo'` says `'foo''`. -/
+def quotedName? (s : String) : Option Name :=
+  let cs := (trimText s).toList
+  match cs, cs.getLast? with
+  | '\'' :: _ :: _, some '\'' => some (ofChars (cs.drop 1).dropLast).toName
+  | _, _ => none
+
 /-- The two modules an import failed on because both declare one name: the one being
-loaded, the one that had the name already, and the clashing name if present. -/
+loaded, the one that had the name already, and the name if it can be read. -/
 def clash? (message : String) : Option (Name × Name × Option Name) :=
   match message.splitOn "import " with
   | _ :: rest :: _ =>
@@ -473,10 +481,8 @@ def clash? (message : String) : Option (Name × Name × Option Name) :=
     | mod :: after :: _ =>
       match after.splitOn " from " with
       | before :: other :: _ =>
-        let decl := match before.splitOn "'" with
-          | _ :: d :: _ => some d.toName
-          | _ => none
-        some (mod.toName, (ofChars (other.toList.takeWhile fun c => !c.isWhitespace)).toName, decl)
+        some (mod.toName, (ofChars (other.toList.takeWhile fun c => !c.isWhitespace)).toName,
+          quotedName? before)
       | _ => none
     | _ => none
   | _ => none
@@ -496,7 +502,9 @@ private def isCoreRoot (n : Name) : Bool :=
 
 /-- Whether a module is, or imports through any number of others, the module `goal`.
 When `goal` is a project module, only project-local imports are followed: dependencies
-cannot import the project, so external `.olean` files need not be read. -/
+cannot import the project, so external `.olean` files need not be read. This assumes that no
+dependency needs a package that is counted as part of the project. When `goal` is not in
+Lean's core, modules of the core are not followed either, as the core imports nothing else. -/
 partial def reaches (info : ProjectInfo) (seen : IO.Ref (Std.HashMap Name (Array Name)))
     (known : IO.Ref (Std.HashMap Name Bool)) (goal : Name) (m : Name) : IO Bool := do
   if m == goal then return true
@@ -518,9 +526,11 @@ partial def reaches (info : ProjectInfo) (seen : IO.Ref (Std.HashMap Name (Array
   known.modify (·.insert m found)
   return found
 
-/-- Loads as many of the built modules as can be loaded together. Where two modules declare
-one name (two programs each with a `main`, or two libraries that cannot be used at once),
-the modules of the project that use one of the two are left out: the one fewer use. -/
+/-- Loads as many of the built modules as can be loaded together. Where modules declare one
+name (programs each with a `main`, or two libraries that cannot be used at once), only one of
+them is kept, the one most of the project uses, and the modules of the project that use any of
+the others are left out. Project modules that declare the name are all settled at once, so
+that a project with many programs is not loaded again for each. -/
 partial def importLoadable (built : Array Name) : IO (Environment × Array Name × Array String) := do
   let info ← readProjectInfo built
   let seen ← IO.mkRef info.allImports
@@ -537,41 +547,48 @@ partial def importLoadable (built : Array Name) : IO (Environment × Array Name 
       let users (goal : Name) : IO (Array Name) := do
         let known ← IO.mkRef {}
         mods.filterM (reaches info seen known goal)
-      -- If several project modules declare the same clashing name (e.g. multiple executables
-      -- each with a `main`), keep only the most-used one so they are all settled in one pass.
-      let projectClashers := match decl? with
+      -- The error names only two modules. Where both are in the project, every project module
+      -- that declares the name takes part. A name not found as it is written (one with a
+      -- number in it, say) leaves the two.
+      let declarers := match decl? with
         | some decl =>
           if info.readable.contains a && info.readable.contains b then
             mods.filter fun m => (info.constNames.getD m #[]).contains decl
           else #[]
         | none => #[]
-      if projectClashers.size > 2 then
-        let mut ranked : Array (Name × Array Name) := #[]
-        for m in projectClashers do
-          ranked := ranked.push (m, ← users m)
-        let mut best := ranked[0]!
-        for entry in ranked do
-          if entry.2.size > best.2.size then best := entry
-        let kept := best.1
-        let mut dropSet : NameSet := {}
-        for (m, us) in ranked do
-          if m != kept then
-            dropSet := us.foldl (·.insert ·) dropSet
-        let drop := dropSet.toArray
-        if drop.isEmpty then throw e
-        let note := s!"{drop.size} modules that declare or use {decl?.get!} are left out: \
-          they cannot be loaded together with {kept}"
-        go (drop.foldl (·.insert ·) without) (said.push note)
-      else
-        let (usersA, usersB) := (← users a, ← users b)
-        let (drop, dropped, kept) ←
-          if usersA.isEmpty && usersB.isEmpty then throw e
-          else if usersB.isEmpty || (!usersA.isEmpty && usersA.size ≤ usersB.size) then
-            pure (usersA, a, b)
-          else pure (usersB, b, a)
-        let note := s!"{drop.size} modules that use {dropped} are left out: it cannot be loaded \
-          together with {kept}, which more of the project uses"
-        go (drop.foldl (·.insert ·) without) (said.push note)
+      let several : Bool := declarers.size ≥ 2
+      let clashers := if several then declarers else #[b, a]
+      -- Leaving out a module nothing in the project uses would change nothing.
+      let mut ranked : Array (Name × Array Name) := #[]
+      for m in clashers do
+        let us ← users m
+        unless us.isEmpty do ranked := ranked.push (m, us)
+      let (kept, why, dropped) ← match ranked.toList with
+        | [] => throw e
+        -- Only one is used: it is the one in the way.
+        | [(m, us)] =>
+          let some other := clashers.find? (· != m) | throw e
+          pure (other, "which the project does not use", #[(m, us)])
+        | first :: rest =>
+          let best := rest.foldl (fun x y => if y.2.size > x.2.size then y else x) first
+          let dropped := ranked.filter (·.1 != best.1)
+          let why := if dropped.all (·.2.size < best.2.size) then "which more of the project uses"
+            else "which no less of the project uses"
+          pure (best.1, why, dropped)
+      let drop := dropped.foldl (fun s (_, us) => us.foldl (·.insert ·) s) ({} : NameSet)
+      let others := dropped.map (·.1)
+      let what := match decl? with
+        | some decl => s!"{decl}"
+        | none => "one name"
+      let note := match others.toList with
+        | [other] =>
+          s!"{drop.size} modules that use {other} are left out: it cannot be loaded together \
+            with {kept}, {why} (both declare {what})"
+        | _ =>
+          s!"{clashers.size} modules declare {what}, and only one can be loaded: {kept} is \
+            kept, {why}. {drop.size} modules that use the others are left out: \
+            {others.extract 0 5}{if others.size > 5 then " ..." else ""}"
+      go (drop.toArray.foldl (·.insert ·) without) (said.push note)
   go {} #[]
 
 def load : IO Ctx := do
