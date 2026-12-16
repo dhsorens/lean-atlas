@@ -682,7 +682,7 @@ impl App {
             decl: None,
             source: Vec::new(),
             show_outside: false,
-            top_by_module: true,
+            top_by_module: false,
             top_expanded: HashSet::new(),
             panels: Vec::new(),
             focus: (0, 0),
@@ -2401,7 +2401,7 @@ mod tests {
             decl: None,
             source: Vec::new(),
             show_outside: false,
-            top_by_module: true,
+            top_by_module: false,
             top_expanded: HashSet::new(),
             panels: Vec::new(),
             focus: (0, 0),
@@ -2457,7 +2457,13 @@ mod tests {
             thm("ModA", "helper", 1, 3, 2), // used -> not top-level
         ]);
 
-        // Starts collapsed, ordered by max depth descending (ModB before ModA).
+        // Starts flat, deepest first.
+        let screen = render_lines(&mut app).join("\n");
+        assert!(!screen.contains("▸ ModB"), "{screen}");
+        assert!(screen.find("ModB.thm1").unwrap() < screen.find("ModA.thm1").unwrap(), "{screen}");
+
+        // `m` groups by module: collapsed, ordered by max depth descending (ModB before ModA).
+        app.on_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
         let screen = render_lines(&mut app).join("\n");
         assert!(screen.contains("▸ ModB  theorems: 1 - max depth: 8"), "{screen}");
         assert!(screen.contains("▸ ModA  theorems: 2 - max depth: 5"), "{screen}");
