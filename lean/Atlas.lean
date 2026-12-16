@@ -856,6 +856,21 @@ partial def depthUnder (uses : Std.HashMap Name (Array Name))
   depths.modify (·.insert n d)
   return d
 
+/-- How many declarations are under one, by what each uses, through any number of others: the
+size of all it rests on. -/
+def coneSize (uses : Std.HashMap Name (Array Name)) (n : Name) : Nat := Id.run do
+  let mut seen : NameSet := {}
+  let mut todo : Array Name := uses.getD n #[]
+  repeat
+    match todo.back? with
+    | none => break
+    | some m =>
+      todo := todo.pop
+      unless m == n || seen.contains m do
+        seen := seen.insert m
+        todo := todo ++ uses.getD m #[]
+  return seen.size
+
 /-! ## Commands -/
 
 def answer (request : Json) : M Json := do
@@ -883,6 +898,11 @@ def answer (request : Json) : M Json := do
     let depths ← IO.mkRef ({} : Std.HashMap Name Nat)
     for n in names do discard <| depthUnder uses depths n
     let depths ← depths.get
+    -- How many of the project's declarations are under each one nothing uses. This ranks the
+    -- top-level results: it says how much each rests on, where the longest chain can be long
+    -- for a small result.
+    let cones : Std.HashMap Name Nat := names.foldl (init := {}) fun acc n =>
+      if (usedBy.getD n {}).isEmpty then acc.insert n (coneSize uses n) else acc
     (Json.arr <$> ·) <| (names.qsort fun a b => displayName a < displayName b).mapM fun n => do
       let uses := match env.find? n with
         | some ci => resolve env n (usedConstants ci)
@@ -893,6 +913,7 @@ def answer (request : Json) : M Json := do
       return (← summary n).mergeObj <| Json.mkObj [
         ("users", ((usedBy.getD n {}).toArray.size : Nat)),
         ("depth", depths.getD n 0),
+        ("cone", cones.getD n 0),
         ("sorryHere", uses.contains ``sorryAx),
         ("compiled", compiled)]
   | "list" =>

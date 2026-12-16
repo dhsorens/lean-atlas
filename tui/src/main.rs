@@ -124,6 +124,8 @@ struct Item {
     line: u64,
     users: u64,
     depth: u64,
+    /// For a declaration nothing uses: how many of the project's declarations are under it.
+    cone: u64,
     sorry: bool,
     /// For an axiom: the class it falls in, and the name it is judged under.
     class: String,
@@ -150,6 +152,7 @@ fn item(v: &Value) -> Item {
         line: v.get("selectionLine").and_then(Value::as_u64).unwrap_or(0),
         users: v.get("users").and_then(Value::as_u64).unwrap_or(0),
         depth: v.get("depth").and_then(Value::as_u64).unwrap_or(0),
+        cone: v.get("cone").and_then(Value::as_u64).unwrap_or(0),
         sorry: v.get("sorryHere").and_then(Value::as_bool).unwrap_or(false),
         class: text(v, "axiomClass"),
         rule: text(v, "rule"),
@@ -900,6 +903,19 @@ impl App {
         }
     }
 
+    /// The theorems nothing else in the project uses, those that rest on the most first.
+    fn top_level(&self) -> Vec<&Item> {
+        let mut roots: Vec<&Item> =
+            self.index.iter().filter(|i| i.kind == "theorem" && i.users == 0).collect();
+        roots.sort_by(|a, b| {
+            b.cone
+                .cmp(&a.cone)
+                .then(b.depth.cmp(&a.depth))
+                .then((&a.file, a.line).cmp(&(&b.file, b.line)))
+        });
+        roots
+    }
+
     fn rebuild(&mut self) {
         let prev: Vec<(usize, Rect)> = self.panels.iter().map(|p| (p.scroll, p.inner)).collect();
         self.panels = match self.view().clone() {
@@ -916,9 +932,7 @@ impl App {
     }
 
     fn home_panels(&self) -> Vec<Panel> {
-        let theorems: Vec<&Item> = self.index.iter().filter(|i| i.kind == "theorem").collect();
-
-        // The theorems nothing else uses, those with the most under them first.
+        // The theorems nothing else uses, those that rest on the most first.
         let mut top = Panel {
             title: if self.top_by_module {
                 "Top-level results (by module)".into()
@@ -928,51 +942,50 @@ impl App {
             ..Panel::default()
         };
         let hint = if self.top_by_module {
-            "Theorems nothing else uses, by module (m: flat, z: fold)."
+            "Theorems nothing uses, by module (m: flat, z: fold)."
         } else {
-            "Theorems nothing else uses, deepest first (m: by module)."
+            "Theorems nothing uses, largest first (m: by module)."
         };
         top.rows.push(Row::styled(hint, dim()));
-        top.rows.push(Row::styled(
-            "Depth is the longest dependency chain under each.",
-            dim(),
-        ));
+        top.rows.push(Row::styled("Numbers: declarations under each · longest chain.", dim()));
         top.rows.push(Row::blank());
-        let mut roots: Vec<&Item> = theorems.iter().copied().filter(|i| i.users == 0).collect();
-        roots.sort_by(|a, b| b.depth.cmp(&a.depth).then((&a.file, a.line).cmp(&(&b.file, b.line))));
+        let roots = self.top_level();
         if self.top_by_module {
             let mut by_mod: BTreeMap<String, Vec<&Item>> = BTreeMap::new();
             for it in roots {
                 by_mod.entry(self.module_name(it)).or_default().push(it);
             }
             let mut groups: Vec<(String, Vec<&Item>)> = by_mod.into_iter().collect();
+            // Each module's theorems keep the ranking, so its first is its top one.
             groups.sort_by(|a, b| {
-                let da = a.1.first().map_or(0, |i| i.depth);
-                let db = b.1.first().map_or(0, |i| i.depth);
-                db.cmp(&da).then(a.0.cmp(&b.0))
+                let ca = a.1.first().map_or(0, |i| i.cone);
+                let cb = b.1.first().map_or(0, |i| i.cone);
+                cb.cmp(&ca).then(a.0.cmp(&b.0))
             });
             for (module, items) in groups {
                 let expanded = self.top_expanded.contains(&module);
                 let chevron = if expanded { "▾ " } else { "▸ " };
-                let max_depth = items.first().map_or(0, |i| i.depth);
                 let count = items.len();
+                let plural = if count == 1 { "" } else { "s" };
+                // The last part of its name: the rest often repeats the module.
+                let best = items.first().map_or("", |i| i.name.rsplit('.').next().unwrap_or(&i.name));
                 top.rows.push(Row {
                     spans: vec![
                         (chevron.into(), Style::new().fg(Color::Cyan)),
                         (module.clone(), bold()),
-                        (format!("  theorems: {count} - max depth: {max_depth}"), dim()),
+                        (format!("  {count} theorem{plural} · top: {best}"), dim()),
                     ],
                     action: Some(Action::ToggleModule(module)),
                 });
                 if expanded {
                     for it in items {
-                        top.rows.push(self.link(it, Some(format!("  {:>3} ", it.depth))));
+                        top.rows.push(self.link(it, Some(format!("  {:>5} {:>3} ", it.cone, it.depth))));
                     }
                 }
             }
         } else {
             for it in roots {
-                top.rows.push(self.link(it, Some(format!("{:>3} ", it.depth))));
+                top.rows.push(self.link(it, Some(format!("{:>5} {:>3} ", it.cone, it.depth))));
             }
         }
 
@@ -1412,9 +1425,7 @@ impl App {
                 let pick = |f: &dyn Fn(&Item) -> bool| -> Vec<String> {
                     self.index.iter().filter(|i| f(i)).map(|i| i.name.clone()).collect()
                 };
-                let mut roots: Vec<&Item> =
-                    self.index.iter().filter(|i| i.kind == "theorem" && i.users == 0).collect();
-                roots.sort_by(|a, b| b.depth.cmp(&a.depth));
+                let roots = self.top_level();
                 out.push_str(&format!(
                     "The reader is on the overview. {} declarations, {} of them theorems.\n",
                     self.index.len(),
@@ -2422,7 +2433,7 @@ mod tests {
         app
     }
 
-    fn thm(module: &str, name: &str, depth: u64, line: u64, users: u64) -> Item {
+    fn thm(module: &str, name: &str, depth: u64, cone: u64, line: u64, users: u64) -> Item {
         Item {
             id: json!([module, name]),
             name: format!("{module}.{name}"),
@@ -2432,6 +2443,7 @@ mod tests {
             line,
             users,
             depth,
+            cone,
             sorry: false,
             class: String::new(),
             rule: String::new(),
@@ -2451,22 +2463,23 @@ mod tests {
     #[test]
     fn fold_top_level_by_module() {
         let mut app = test_app(vec![
-            thm("ModA", "thm1", 5, 10, 0),
-            thm("ModA", "thm2", 2, 20, 0),
-            thm("ModB", "thm1", 8, 5, 0),
-            thm("ModA", "helper", 1, 3, 2), // used -> not top-level
+            thm("ModA", "thm1", 5, 20, 10, 0),
+            thm("ModA", "thm2", 2, 30, 20, 0), // shallower than thm1, but rests on more
+            thm("ModB", "thm1", 8, 50, 5, 0),
+            thm("ModA", "helper", 1, 0, 3, 2), // used -> not top-level
         ]);
 
-        // Starts flat, deepest first.
+        // Starts flat, those that rest on the most first, whatever their depth.
         let screen = render_lines(&mut app).join("\n");
         assert!(!screen.contains("▸ ModB"), "{screen}");
-        assert!(screen.find("ModB.thm1").unwrap() < screen.find("ModA.thm1").unwrap(), "{screen}");
+        assert!(screen.find("ModB.thm1").unwrap() < screen.find("ModA.thm2").unwrap(), "{screen}");
+        assert!(screen.find("ModA.thm2").unwrap() < screen.find("ModA.thm1").unwrap(), "{screen}");
 
-        // `m` groups by module: collapsed, ordered by max depth descending (ModB before ModA).
+        // `m` groups by module: collapsed, ordered by their top theorem (ModB before ModA).
         app.on_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
         let screen = render_lines(&mut app).join("\n");
-        assert!(screen.contains("▸ ModB  theorems: 1 - max depth: 8"), "{screen}");
-        assert!(screen.contains("▸ ModA  theorems: 2 - max depth: 5"), "{screen}");
+        assert!(screen.contains("▸ ModB  1 theorem · top: thm1"), "{screen}");
+        assert!(screen.contains("▸ ModA  2 theorems · top: thm2"), "{screen}");
         assert!(!screen.contains("ModB.thm1"), "{screen}");
         assert!(!screen.contains("ModA.thm1"), "{screen}");
         assert!(screen.find("▸ ModB").unwrap() < screen.find("▸ ModA").unwrap());
@@ -2474,7 +2487,7 @@ mod tests {
         // Enter expands focused module (ModB) and keeps focus on ModB.
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let screen = render_lines(&mut app).join("\n");
-        assert!(screen.contains("▾ ModB  theorems: 1 - max depth: 8"), "{screen}");
+        assert!(screen.contains("▾ ModB  1 theorem · top: thm1"), "{screen}");
         assert!(screen.contains("ModB.thm1"), "{screen}");
         assert!(!screen.contains("ModA.thm1"), "{screen}");
         assert_eq!(
@@ -2517,7 +2530,7 @@ mod tests {
             Some(Action::ToggleModule("ModB".into()))
         );
 
-        // Move focus onto ModA, switch to flat mode -> focus lands on ModA's deepest theorem.
+        // Move focus onto ModA, switch to flat mode -> focus lands on ModA's top theorem.
         app.step(true);
         assert_eq!(app.focused_action(), Some(Action::ToggleModule("ModA".into())));
         app.on_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
@@ -2525,7 +2538,7 @@ mod tests {
         assert!(!screen.contains("▸ ModB"), "{screen}");
         assert!(screen.contains("ModB.thm1"), "{screen}");
         assert!(screen.contains("ModA.thm1"), "{screen}");
-        assert_eq!(app.focused_action(), Some(Action::Open(json!(["ModA", "thm1"]))));
+        assert_eq!(app.focused_action(), Some(Action::Open(json!(["ModA", "thm2"]))));
 
         // Switching back to grouped mode returns focus to ModA.
         app.on_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
