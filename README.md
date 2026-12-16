@@ -16,7 +16,9 @@ Build the project (`lake build`), then, anywhere inside it:
     lean-atlas
 
 This opens the app on an overview: the theorems nothing else in the project uses, the proofs
-with `sorry` and the project's own axioms, the most-used lemmas, and the files. Click a
+with `sorry` and the project's own axioms, the most-used lemmas, and the files. The theorems
+nothing uses come first by how many of the project's declarations they rest on in all, which
+brings the main results to the top; the longest chain of them is shown beside. Click a
 theorem, or choose it with the arrows and Enter, to see its statement and source beside what
 it depends on and what uses it; each of those opens in turn.
 
