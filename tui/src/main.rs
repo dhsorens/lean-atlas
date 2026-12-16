@@ -134,6 +134,11 @@ struct Item {
     compiled: String,
 }
 
+/// Whether a module is `scope` itself or sits in the folder of that name.
+fn within(module: &str, scope: &str) -> bool {
+    module.strip_prefix(scope).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
 fn text(v: &Value, key: &str) -> String {
     v.get(key).and_then(Value::as_str).unwrap_or("").to_string()
 }
@@ -563,10 +568,14 @@ enum Action {
     ToggleModule(String),
     ToggleAllModules,
     ToggleTopGrouping,
+    /// Show on the overview only what is in this module, or the folder of modules.
+    Scope(String),
     /// Accept or reject an axiom, or with `None` go back to the default.
     Judge(Option<bool>),
     ChatToggle,
     ChatMove,
+    /// Empty the chat and start a new conversation.
+    ChatClear,
     Quit,
 }
 
@@ -577,7 +586,17 @@ enum View {
     Decl(Value),
 }
 
-const KINDS: [&str; 5] = ["everything", "theorems", "definitions", "axioms", "types"];
+const KINDS: [&str; 6] = ["everything", "theorems", "definitions", "axioms", "types", "modules"];
+/// The kind under which the search lists modules and the folders they sit in.
+const MODULES: usize = 5;
+
+/// A module, or a folder of them, with what it holds.
+struct Place {
+    name: String,
+    modules: usize,
+    top: usize,
+    sorries: usize,
+}
 
 #[derive(Default)]
 struct Row {
@@ -619,6 +638,8 @@ struct App {
     show_outside: bool,
     top_by_module: bool,
     top_expanded: HashSet<String>,
+    /// The module, or folder of modules, the overview is narrowed to.
+    scope: Option<String>,
     panels: Vec<Panel>,
     /// The panel and the row the keys act on.
     focus: (usize, usize),
@@ -687,6 +708,7 @@ impl App {
             show_outside: false,
             top_by_module: false,
             top_expanded: HashSet::new(),
+            scope: None,
             panels: Vec::new(),
             focus: (0, 0),
             size: (120, 40),
@@ -903,10 +925,56 @@ impl App {
         }
     }
 
+    /// Whether a declaration is in the module, or folder of modules, the overview shows.
+    fn in_scope(&self, it: &Item) -> bool {
+        self.scope.as_ref().is_none_or(|s| within(&self.module_name(it), s))
+    }
+
+    /// Every module and every folder above one, in order, so that each folder comes just
+    /// before what is in it.
+    fn places(&self) -> Vec<Place> {
+        let mut found: BTreeMap<String, Place> = BTreeMap::new();
+        let mut modules: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        for it in &self.index {
+            let counts = modules.entry(self.module_name(it)).or_default();
+            counts.0 += usize::from(it.kind == "theorem" && it.users == 0);
+            counts.1 += usize::from(it.sorry);
+        }
+        for (module, (top, sorries)) in modules {
+            let parts: Vec<&str> = module.split('.').collect();
+            for n in 1..=parts.len() {
+                let name = parts[..n].join(".");
+                let place = found.entry(name.clone()).or_insert(Place { name, modules: 0, top: 0, sorries: 0 });
+                place.modules += 1;
+                place.top += top;
+                place.sorries += sorries;
+            }
+        }
+        // `A.B` and `A.B.C` sort apart when a name such as `A.B-x` falls between them.
+        let mut places: Vec<Place> = found.into_values().collect();
+        places.sort_by(|a, b| a.name.split('.').cmp(b.name.split('.')));
+        places
+    }
+
+    /// The modules and folders whose names hold every word typed.
+    fn place_matches(&self, query: &str) -> Vec<Place> {
+        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        self.places()
+            .into_iter()
+            .filter(|p| {
+                let name = p.name.to_lowercase();
+                words.iter().all(|w| name.contains(w))
+            })
+            .collect()
+    }
+
     /// The theorems nothing else in the project uses, those that rest on the most first.
     fn top_level(&self) -> Vec<&Item> {
-        let mut roots: Vec<&Item> =
-            self.index.iter().filter(|i| i.kind == "theorem" && i.users == 0).collect();
+        let mut roots: Vec<&Item> = self
+            .index
+            .iter()
+            .filter(|i| i.kind == "theorem" && i.users == 0 && self.in_scope(i))
+            .collect();
         roots.sort_by(|a, b| {
             b.cone
                 .cmp(&a.cone)
@@ -946,6 +1014,9 @@ impl App {
         } else {
             "Theorems nothing uses, largest first (m: by module)."
         };
+        if let Some(scope) = &self.scope {
+            top.title.push_str(&format!(" in {scope}"));
+        }
         top.rows.push(Row::styled(hint, dim()));
         top.rows.push(Row::styled("Numbers: declarations under each · longest chain.", dim()));
         top.rows.push(Row::blank());
@@ -990,14 +1061,15 @@ impl App {
         }
 
         let mut attention = Panel { title: "Needs attention".into(), ..Panel::default() };
-        let sorries: Vec<&Item> = self.index.iter().filter(|i| i.sorry).collect();
+        let sorries: Vec<&Item> = self.index.iter().filter(|i| i.sorry && self.in_scope(i)).collect();
         let compiled: Vec<&Item> = self
             .index
             .iter()
-            .filter(|i| !i.compiled.is_empty())
+            .filter(|i| !i.compiled.is_empty() && self.in_scope(i))
             .filter(|i| self.policy.verdict(&i.compiled, "compiled") != Verdict::Accepted)
             .collect();
-        let mut axioms: Vec<&Item> = self.index.iter().filter(|i| i.kind == "axiom").collect();
+        let mut axioms: Vec<&Item> =
+            self.index.iter().filter(|i| i.kind == "axiom" && self.in_scope(i)).collect();
         axioms.sort_by_key(|i| self.policy.verdict(&i.rule, &i.class));
         if sorries.is_empty() && compiled.is_empty() && axioms.is_empty() {
             attention.rows.push(Row::plain(
@@ -1026,7 +1098,7 @@ impl App {
         let mut hubs: Vec<&Item> = self
             .index
             .iter()
-            .filter(|i| i.users > 0 && matches!(i.kind.as_str(), "theorem" | "axiom"))
+            .filter(|i| i.users > 0 && matches!(i.kind.as_str(), "theorem" | "axiom") && self.in_scope(i))
             .collect();
         hubs.sort_by(|a, b| b.users.cmp(&a.users).then(a.name.cmp(&b.name)));
         for it in hubs.into_iter().take(40) {
@@ -1034,7 +1106,8 @@ impl App {
         }
 
         let mut files = Panel { title: "Files".into(), ..Panel::default() };
-        let mut names: Vec<String> = self.index.iter().map(|i| i.file.clone()).collect();
+        let mut names: Vec<String> =
+            self.index.iter().filter(|i| self.in_scope(i)).map(|i| i.file.clone()).collect();
         names.sort();
         names.dedup();
         for name in names {
@@ -1068,12 +1141,29 @@ impl App {
             })
             .filter(|i| {
                 let name = i.name.to_lowercase();
-                words.iter().all(|w| name.contains(w))
+                let path = self.module_path(i).to_lowercase();
+                words.iter().all(|w| name.contains(w) || path.contains(w))
             })
             .collect()
     }
 
+    /// A declaration's name written after its module, as in `A.B.thm` for `thm` in module
+    /// `A.B`. Where the name begins with the end of the module, that part is written once:
+    /// `B.thm` in module `A.B` is `A.B.thm`, as is `A.B.thm` itself.
+    fn module_path(&self, it: &Item) -> String {
+        let module: Vec<&str> = it.module.split('.').filter(|p| !p.is_empty()).collect();
+        let name: Vec<&str> = it.name.split('.').collect();
+        let shared = (0..=module.len().min(name.len()))
+            .rev()
+            .find(|&k| module[module.len() - k..] == name[..k])
+            .unwrap_or(0);
+        module.iter().chain(&name[shared..]).copied().collect::<Vec<_>>().join(".")
+    }
+
     fn search_panel(&self, query: &str, kind: usize, file: &Option<String>) -> Panel {
+        if kind == MODULES {
+            return self.places_panel(query);
+        }
         let mut found = self.matches(query, kind, file);
         if file.is_some() {
             found.sort_by_key(|i| i.line);
@@ -1085,6 +1175,44 @@ impl App {
         let mut panel = Panel { title, ..Panel::default() };
         panel.rows.extend(found.into_iter().take(2000).map(|it| self.link(it, None)));
         if panel.rows.is_empty() {
+            panel.rows.push(Row::styled("Nothing matches.", dim()));
+        }
+        panel
+    }
+
+    /// Modules and folders of them. With nothing typed, all of them as a tree; with words
+    /// typed, those whose names hold them, written out in full.
+    fn places_panel(&self, query: &str) -> Panel {
+        let found = self.place_matches(query);
+        let tree = query.trim().is_empty();
+        let mut panel = Panel { title: format!("Modules ({})", found.len()), ..Panel::default() };
+        panel.rows.push(Row::styled("Enter: show only this on the overview.", dim()));
+        panel.rows.push(Row::blank());
+        for place in found {
+            let depth = place.name.matches('.').count();
+            let shown = if tree {
+                let last = place.name.rsplit('.').next().unwrap_or(&place.name);
+                format!("{}{last}", "  ".repeat(depth))
+            } else {
+                place.name.clone()
+            };
+            let mut about = Vec::new();
+            if place.modules > 1 {
+                about.push(format!("{} modules", place.modules));
+            }
+            if place.top > 0 {
+                about.push(format!("{} top-level", place.top));
+            }
+            if place.sorries > 0 {
+                about.push(format!("{} with sorry", place.sorries));
+            }
+            let style = if place.modules > 1 { bold() } else { Style::new() };
+            panel.rows.push(Row {
+                spans: vec![(shown, style), (format!("  {}", about.join(" · ")), dim())],
+                action: Some(Action::Scope(place.name)),
+            });
+        }
+        if panel.rows.len() == 2 {
             panel.rows.push(Row::styled("Nothing matches.", dim()));
         }
         panel
@@ -1423,12 +1551,17 @@ impl App {
         match self.view() {
             View::Home => {
                 let pick = |f: &dyn Fn(&Item) -> bool| -> Vec<String> {
-                    self.index.iter().filter(|i| f(i)).map(|i| i.name.clone()).collect()
+                    self.index.iter().filter(|i| self.in_scope(i) && f(i)).map(|i| i.name.clone()).collect()
                 };
                 let roots = self.top_level();
+                if let Some(scope) = &self.scope {
+                    out.push_str(&format!(
+                        "The overview is narrowed to the module {scope} and the modules in it; the lists below are of those alone.\n"
+                    ));
+                }
                 out.push_str(&format!(
                     "The reader is on the overview. {} declarations, {} of them theorems.\n",
-                    self.index.len(),
+                    pick(&|_| true).len(),
                     pick(&|i| i.kind == "theorem").len(),
                 ));
                 out.push_str(&format!(
@@ -1439,6 +1572,14 @@ impl App {
                 out.push_str(&format!(
                     "The project's own axioms: {}\n",
                     names(pick(&|i| i.kind == "axiom"), 40)
+                ));
+            }
+            View::Search { query, kind: MODULES, .. } => {
+                let found = self.place_matches(query);
+                out.push_str(&format!(
+                    "The reader is looking through the project's modules for '{query}'. {} match: {}\n",
+                    found.len(),
+                    names(found.into_iter().map(|p| p.name).collect(), 40)
                 ));
             }
             View::Search { query, kind, file } => {
@@ -1642,7 +1783,11 @@ impl App {
             if chat.focused { bold() } else { Style::new() },
         ));
         // Its own buttons, at the right of its first line.
-        let buttons = [(" move (^P) ", Action::ChatMove), (" close (^T) ", Action::ChatToggle)];
+        let buttons = [
+            (" clear (^L) ", Action::ChatClear),
+            (" move (^P) ", Action::ChatMove),
+            (" close (^T) ", Action::ChatToggle),
+        ];
         let wide: u16 = buttons.iter().map(|(label, _)| label.chars().count() as u16).sum();
         chat.hits.clear();
         if rect.width > wide + 24 {
@@ -1718,6 +1863,23 @@ impl App {
 
     // -- Doing things ---------------------------------------------------------------------
 
+    /// The module of what the keys are on: a declaration, a file, or a module heading.
+    fn focused_module(&self) -> Option<String> {
+        match self.focused_action()? {
+            Action::ToggleModule(module) | Action::Scope(module) => Some(module),
+            Action::Open(id) => self.index.iter().find(|i| i.id == id).map(|i| self.module_name(i)),
+            Action::SearchFile(file) => self.index.iter().find(|i| i.file == file).map(|i| self.module_name(i)),
+            _ => None,
+        }
+    }
+
+    /// The overview, one folder wider; past the top, the whole project.
+    fn widen(&mut self) {
+        self.scope = self.scope.take().and_then(|s| s.rsplit_once('.').map(|(up, _)| up.to_string()));
+        self.rebuild();
+        self.focus_top(0);
+    }
+
     fn focused_action(&self) -> Option<Action> {
         let (p, row) = self.focus;
         self.panels.get(p).and_then(|p| p.rows.get(row)).and_then(|r| r.action.clone())
@@ -1754,6 +1916,15 @@ impl App {
             Action::Search => self.go(View::Search { query: String::new(), kind: 0, file: None }),
             Action::SearchFile(file) => {
                 self.go(View::Search { query: String::new(), kind: 0, file: Some(file) })
+            }
+            Action::Scope(scope) => {
+                self.scope = Some(scope);
+                if matches!(self.view(), View::Home) {
+                    self.rebuild();
+                    self.focus_top(0);
+                } else {
+                    self.go(View::Home);
+                }
             }
             Action::Editor => self.open_editor(),
             Action::ToggleOutside => {
@@ -1845,6 +2016,15 @@ impl App {
                 self.chat.open = !self.chat.open;
                 self.chat.focused = self.chat.open;
             }
+            Action::ChatClear => {
+                // An answer on its way is dropped with the rest; what is being typed stays.
+                self.chat.reply = None;
+                self.chat.said.clear();
+                self.chat.session = None;
+                self.chat.told.clear();
+                self.chat.doing.clear();
+                self.chat.up = 0;
+            }
             Action::ChatMove => {
                 self.chat.side = match (self.chat.open, self.chat.side) {
                     (false, side) => side,
@@ -1934,6 +2114,7 @@ impl App {
             match key.code {
                 KeyCode::Char('t') => return self.act(Action::ChatToggle),
                 KeyCode::Char('p') => return self.act(Action::ChatMove),
+                KeyCode::Char('l') if self.chat.open => return self.act(Action::ChatClear),
                 _ => {}
             }
         }
@@ -1952,6 +2133,9 @@ impl App {
                     self.act(action);
                 }
                 return;
+            }
+            KeyCode::Esc if matches!(self.view(), View::Home) && self.scope.is_some() => {
+                return self.widen();
             }
             KeyCode::Esc => return self.back(),
             _ => {}
@@ -1981,6 +2165,11 @@ impl App {
             KeyCode::Char('a') => self.act(Action::ToggleOutside),
             KeyCode::Char('m') => self.act(Action::ToggleTopGrouping),
             KeyCode::Char('z') => self.act(Action::ToggleAllModules),
+            KeyCode::Char('s') => {
+                if let Some(module) = self.focused_module() {
+                    self.act(Action::Scope(module));
+                }
+            }
             KeyCode::Char('y') => self.judge(Some(true)),
             KeyCode::Char('n') => self.judge(Some(false)),
             KeyCode::Char('u') => self.judge(None),
@@ -2115,28 +2304,33 @@ impl App {
         // The second: where we are.
         let context = match self.view() {
             View::Home => {
-                let count = |f: &dyn Fn(&Item) -> bool| self.index.iter().filter(|i| f(i)).count();
-                let mut files: Vec<&String> = self.index.iter().map(|i| &i.file).collect();
+                let count =
+                    |f: &dyn Fn(&Item) -> bool| self.index.iter().filter(|i| self.in_scope(i) && f(i)).count();
+                let mut files: Vec<&String> =
+                    self.index.iter().filter(|i| self.in_scope(i)).map(|i| &i.file).collect();
                 files.sort();
                 files.dedup();
                 // The Lean the project is pinned to, as its `lean-toolchain` names it.
                 let lean = std::fs::read_to_string(self.root.join("lean-toolchain")).unwrap_or_default();
                 let lean = lean.trim().rsplit(':').next().unwrap_or("").to_string();
                 let lean = if lean.is_empty() { String::new() } else { format!(" Lean {lean} ·") };
-                Line::from(vec![
-                    Span::styled(format!(" {} ", self.project()), bold()),
-                    Span::styled(
-                        format!(
-                            "{lean} {} files · {} theorems · {} definitions · {} axioms · {} with sorry",
-                            files.len(),
-                            count(&|i| i.kind == "theorem"),
-                            count(&|i| matches!(i.kind.as_str(), "def" | "instance" | "opaque")),
-                            count(&|i| i.kind == "axiom"),
-                            count(&|i| i.sorry),
-                        ),
-                        dim(),
+                let mut line = vec![Span::styled(format!(" {} ", self.project()), bold())];
+                if let Some(scope) = &self.scope {
+                    line.push(Span::styled(format!("› {scope} "), bold().fg(Color::Cyan)));
+                    line.push(Span::styled("(Esc: wider) ·", dim()));
+                }
+                line.push(Span::styled(
+                    format!(
+                        "{lean} {} files · {} theorems · {} definitions · {} axioms · {} with sorry",
+                        files.len(),
+                        count(&|i| i.kind == "theorem"),
+                        count(&|i| matches!(i.kind.as_str(), "def" | "instance" | "opaque")),
+                        count(&|i| i.kind == "axiom"),
+                        count(&|i| i.sorry),
                     ),
-                ])
+                    dim(),
+                ));
+                Line::from(line)
             }
             View::Search { query, kind, .. } => Line::from(vec![
                 Span::styled(" Search: ", bold()),
@@ -2216,10 +2410,10 @@ impl App {
 
         // The last line: the keys, and what was last said.
         let keys = match self.view() {
-            _ if in_chat => " Enter: send · Esc: back to the proofs · ↑↓: scroll · ^P: move the chat · ^T: close it",
+            _ if in_chat => " Enter: send · Esc: back to the proofs · ↑↓: scroll · ^L: clear the chat · ^P: move it · ^T: close it",
             View::Search { .. } => " type to filter · ↑↓ choose · Enter open · Tab kind · Esc back · ^T chat",
             View::Decl(_) => " click or ↑↓ Enter: open · Tab: panel · ←/→: back/forward · o: editor · a: outside · y/n/u: judge an axiom · /: search · c: chat · q: quit",
-            View::Home => " click/Enter: open or fold · m: module/flat · z: fold all · Tab: panel · y/n/u: judge · /: search · c: chat · q: quit",
+            View::Home => " Enter: open/fold · m: by module · z: fold all · s: narrow · Tab: panel · y/n/u: judge · /: search · c: chat · q: quit",
         };
         // What was last said comes first: the keys can fill the line.
         let mut footer = Vec::new();
@@ -2414,6 +2608,7 @@ mod tests {
             show_outside: false,
             top_by_module: false,
             top_expanded: HashSet::new(),
+            scope: None,
             panels: Vec::new(),
             focus: (0, 0),
             size: (120, 40),
@@ -2545,5 +2740,84 @@ mod tests {
         let screen = render_lines(&mut app).join("\n");
         assert!(screen.contains("▸ ModB"), "{screen}");
         assert_eq!(app.focused_action(), Some(Action::ToggleModule("ModA".into())));
+    }
+
+    #[test]
+    fn narrow_the_overview_to_a_module() {
+        let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
+        let mut app = test_app(vec![
+            thm("A.B.X", "t", 1, 10, 1, 0),
+            thm("A.B.Y", "t", 1, 20, 1, 0),
+            thm("A.C", "t", 1, 30, 1, 0),
+            thm("AB", "t", 1, 40, 1, 0), // shares a beginning with `A`, but is not in it
+        ]);
+        let tops = |app: &App| -> Vec<String> { app.top_level().iter().map(|i| i.name.clone()).collect() };
+
+        // The search lists modules and folders as a tree when nothing is typed.
+        app.on_key(key(KeyCode::Char('/')));
+        for _ in 0..MODULES {
+            app.on_key(key(KeyCode::Tab));
+        }
+        let names: Vec<String> = app.places().into_iter().map(|p| p.name).collect();
+        assert_eq!(names, ["A", "A.B", "A.B.X", "A.B.Y", "A.C", "AB"]);
+        let screen = render_lines(&mut app).join("\n");
+        assert!(screen.contains("A  3 modules · 3 top-level"), "{screen}");
+        assert!(screen.contains("    X  1 top-level"), "{screen}");
+        assert!(!screen.contains("0 top-level"), "{screen}");
+
+        // Typing narrows it, and Enter shows only that module on the overview.
+        for c in "b y".chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        let screen = render_lines(&mut app).join("\n");
+        assert!(screen.contains("A.B.Y  1 top-level"), "{screen}");
+        assert!(!screen.contains("A.B.X"), "{screen}");
+        app.on_key(key(KeyCode::Enter));
+        assert!(matches!(app.view(), View::Home));
+        assert_eq!(tops(&app), ["A.B.Y.t"]);
+        let screen = render_lines(&mut app).join("\n");
+        assert!(screen.contains("› A.B.Y (Esc: wider)"), "{screen}");
+        assert!(screen.contains("Top-level results in A.B.Y"), "{screen}");
+
+        // Esc widens one folder at a time, then to the whole project.
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(tops(&app), ["A.B.Y.t", "A.B.X.t"]);
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(tops(&app), ["A.C.t", "A.B.Y.t", "A.B.X.t"]);
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.scope, None);
+        assert_eq!(tops(&app).len(), 4);
+
+        // `s` narrows to the module of the theorem the keys are on.
+        app.focus_top(0);
+        assert_eq!(app.focused_action(), Some(Action::Open(json!(["AB", "t"]))));
+        app.on_key(key(KeyCode::Char('s')));
+        assert_eq!(app.scope.as_deref(), Some("AB"));
+        assert_eq!(tops(&app), ["AB.t"]);
+    }
+
+    #[test]
+    fn search_by_module_and_name() {
+        let named = |module: &str, name: &str| Item { name: name.into(), ..thm(module, "x", 1, 1, 1, 0) };
+        let app = test_app(vec![
+            named("ProverAsm.Transcript.Arm", "ProverAsm.Transcript.Arm.theorems_hold"),
+            named("Kraken.X64.Examples.Examples", "move_2_regs_to_heap_correct"),
+            named("Kraken.X64.Sep", "Sep.load_sep"),
+        ]);
+        let found = |q: &str| -> Vec<String> { app.matches(q, 0, &None).iter().map(|i| i.name.clone()).collect() };
+        let paths: Vec<String> = app.index.iter().map(|i| app.module_path(i)).collect();
+        assert_eq!(
+            paths,
+            [
+                "ProverAsm.Transcript.Arm.theorems_hold",
+                "Kraken.X64.Examples.Examples.move_2_regs_to_heap_correct",
+                "Kraken.X64.Sep.load_sep",
+            ]
+        );
+        assert_eq!(found("ProverAsm.Transcript.Arm.theorems_hold"), ["ProverAsm.Transcript.Arm.theorems_hold"]);
+        assert_eq!(found("Examples.move_2"), ["move_2_regs_to_heap_correct"]);
+        assert_eq!(found("x64.sep.load"), ["Sep.load_sep"]);
+        assert_eq!(found("x64 heap"), ["move_2_regs_to_heap_correct"]);
+        assert!(found("Arm.move").is_empty());
     }
 }

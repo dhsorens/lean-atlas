@@ -437,14 +437,29 @@ def readProjectInfo (built : Array Name) : IO ProjectInfo := do
   let mut projectImports : Std.HashMap Name (Array Name) := {}
   let mut allImports : Std.HashMap Name (Array Name) := {}
   let mut constNames : Std.HashMap Name (Array Name) := {}
+  -- Whether a module from outside the project is there to import.
+  let mut found : Std.HashMap Name Bool := {}
   for m in built do
     try
       let (data, _) ← readModuleData (← findOLean m)
       let imps := data.imports.map (·.module)
-      readable := readable.insert m
-      projectImports := projectImports.insert m (imps.filter (projectRoots.contains ·.getRoot))
-      allImports := allImports.insert m imps
-      constNames := constNames.insert m data.constNames
+      -- A file left by an earlier build can import a dependency the project has dropped: it
+      -- counts as not built.
+      let mut complete := true
+      for i in imps do
+        unless projectRoots.contains i.getRoot do
+          let there ← match found[i]? with
+            | some there => pure there
+            | none =>
+              let there ← try (← findOLean i).pathExists catch _ => pure false
+              found := found.insert i there
+              pure there
+          unless there do complete := false
+      if complete then
+        readable := readable.insert m
+        projectImports := projectImports.insert m (imps.filter (projectRoots.contains ·.getRoot))
+        allImports := allImports.insert m imps
+        constNames := constNames.insert m data.constNames
     catch _ => pure ()
   return { readable, projectImports, allImports, constNames }
 
@@ -604,6 +619,15 @@ def load : IO Ctx := do
     throw <| IO.userError
       "no built modules found: run `lake build` first, and run this script through `lake env`"
   roots := roots.qsort (·.toString < ·.toString)
+  -- Lake leaves the built file of a module whose source is deleted: it is no longer part of
+  -- the project. Where no source is found at all, the sources are elsewhere and all is kept.
+  let srcPath ← getSrcSearchPath
+  let current ← roots.filterM fun m => srcPath.anyM fun dir => (modToFilePath dir m "lean").pathExists
+  if !current.isEmpty && current.size < roots.size then
+    let stale := roots.filter (!current.contains ·)
+    IO.eprintln s!"lean-atlas: {stale.size} built modules have no source file any more and are left \
+      out: {stale.extract 0 5}{if stale.size > 5 then " ..." else ""}"
+    roots := current
   let (env, loaded, said) ← importLoadable roots
   for note in said do IO.eprintln s!"lean-atlas: {note}"
   if loaded.size < roots.size then
@@ -625,7 +649,7 @@ def load : IO Ctx := do
         pure o
     origins := origins.push origin
   let cwd := (← IO.FS.realPath (← IO.currentDir)).toString
-  return { env, origins, srcPath := ← getSrcSearchPath, cwd,
+  return { env, origins, srcPath, cwd,
            files := ← IO.mkRef {}, usedBy := ← IO.mkRef none }
 
 /-! ## Finding what was asked for -/

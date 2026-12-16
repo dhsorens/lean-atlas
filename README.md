@@ -28,16 +28,18 @@ it depends on and what uses it; each of those opens in turn.
 | ← →, or Backspace | back and forward |
 | Tab | the next panel |
 | mouse wheel, PageUp, PageDown | scroll |
-| `/` | search by name |
+| `/` | search by name, or by module and name (`Examples.move_2`); Tab chooses what to look for, modules among them |
 | `g` | the overview |
 | `o` | open the declaration in the editor (`cursor` or `code`; set `LEAN_ATLAS_EDITOR` for another) |
 | `a` | show what comes from outside the project |
 | `m` | group top-level results by module, or show them flat |
 | `z` | expand or collapse all modules in top-level results |
+| `s` | show on the overview only the module of the chosen row; Esc widens it a folder at a time |
 | `y`, `n`, `u` | accept the chosen axiom, reject it, or go back to the default |
 | `c` | open the chat and type in it |
 | Ctrl+T | open or close the chat |
 | Ctrl+P | move the chat: lower right, lower left, bottom |
+| Ctrl+L | clear the chat and start a new conversation |
 | `q` | quit |
 
 The chat asks Claude about what is on screen: it is told which declaration is open, with its
