@@ -3,7 +3,7 @@
 //! It starts the Lean script (`lean/Atlas.lean`) in the project with `lake env lean --run`,
 //! keeps it running, and asks it about the declarations the reader opens.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -119,6 +119,7 @@ struct Item {
     id: Value,
     name: String,
     kind: String,
+    module: String,
     file: String,
     line: u64,
     users: u64,
@@ -144,6 +145,7 @@ fn item(v: &Value) -> Item {
         id: v["id"].clone(),
         name: text(v, "name"),
         kind: text(v, "kind"),
+        module: text(v, "module"),
         file: text(v, "file"),
         line: v.get("selectionLine").and_then(Value::as_u64).unwrap_or(0),
         users: v.get("users").and_then(Value::as_u64).unwrap_or(0),
@@ -545,7 +547,7 @@ fn wrap_as_written(s: &str, width: usize) -> Vec<String> {
 // ---------------------------------------------------------------------------------------
 // The screen: panels of rows, some of which do something when chosen
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Action {
     Open(Value),
     Home,
@@ -555,6 +557,9 @@ enum Action {
     SearchFile(String),
     Editor,
     ToggleOutside,
+    ToggleModule(String),
+    ToggleAllModules,
+    ToggleTopGrouping,
     /// Accept or reject an axiom, or with `None` go back to the default.
     Judge(Option<bool>),
     ChatToggle,
@@ -609,6 +614,8 @@ struct App {
     decl: Option<Value>,
     source: Vec<(u64, String)>,
     show_outside: bool,
+    top_by_module: bool,
+    top_expanded: HashSet<String>,
     panels: Vec<Panel>,
     /// The panel and the row the keys act on.
     focus: (usize, usize),
@@ -675,6 +682,8 @@ impl App {
             decl: None,
             source: Vec::new(),
             show_outside: false,
+            top_by_module: false,
+            top_expanded: HashSet::new(),
             panels: Vec::new(),
             focus: (0, 0),
             size: (120, 40),
@@ -883,15 +892,26 @@ impl App {
         Row::styled(title, bold().fg(Color::Yellow))
     }
 
+    fn module_name(&self, it: &Item) -> String {
+        if it.module.is_empty() {
+            self.relative(&it.file)
+        } else {
+            it.module.clone()
+        }
+    }
+
     fn rebuild(&mut self) {
-        let scrolls: Vec<usize> = self.panels.iter().map(|p| p.scroll).collect();
+        let prev: Vec<(usize, Rect)> = self.panels.iter().map(|p| (p.scroll, p.inner)).collect();
         self.panels = match self.view().clone() {
             View::Home => self.home_panels(),
             View::Search { query, kind, file } => vec![self.search_panel(&query, kind, &file)],
             View::Decl(_) => self.decl_panels(),
         };
-        for (panel, scroll) in self.panels.iter_mut().zip(scrolls) {
-            panel.scroll = scroll.min(panel.rows.len().saturating_sub(1));
+        if self.panels.len() == prev.len() {
+            for (panel, (scroll, inner)) in self.panels.iter_mut().zip(prev) {
+                panel.inner = inner;
+                panel.scroll = scroll.min(panel.rows.len().saturating_sub(1));
+            }
         }
     }
 
@@ -899,20 +919,61 @@ impl App {
         let theorems: Vec<&Item> = self.index.iter().filter(|i| i.kind == "theorem").collect();
 
         // The theorems nothing else uses, those with the most under them first.
-        let mut top = Panel { title: "Top-level results".into(), ..Panel::default() };
+        let mut top = Panel {
+            title: if self.top_by_module {
+                "Top-level results (by module)".into()
+            } else {
+                "Top-level results".into()
+            },
+            ..Panel::default()
+        };
+        let hint = if self.top_by_module {
+            "Theorems nothing else uses, by module (m: flat, z: fold)."
+        } else {
+            "Theorems nothing else uses, deepest first (m: by module)."
+        };
+        top.rows.push(Row::styled(hint, dim()));
         top.rows.push(Row::styled(
-            "Theorems that nothing else in the project uses, those that build on the most first.",
-            dim(),
-        ));
-        top.rows.push(Row::styled(
-            "The number is the longest chain of the project's declarations under each.",
+            "Depth is the longest dependency chain under each.",
             dim(),
         ));
         top.rows.push(Row::blank());
         let mut roots: Vec<&Item> = theorems.iter().copied().filter(|i| i.users == 0).collect();
         roots.sort_by(|a, b| b.depth.cmp(&a.depth).then((&a.file, a.line).cmp(&(&b.file, b.line))));
-        for it in roots {
-            top.rows.push(self.link(it, Some(format!("{:>3} ", it.depth))));
+        if self.top_by_module {
+            let mut by_mod: BTreeMap<String, Vec<&Item>> = BTreeMap::new();
+            for it in roots {
+                by_mod.entry(self.module_name(it)).or_default().push(it);
+            }
+            let mut groups: Vec<(String, Vec<&Item>)> = by_mod.into_iter().collect();
+            groups.sort_by(|a, b| {
+                let da = a.1.first().map_or(0, |i| i.depth);
+                let db = b.1.first().map_or(0, |i| i.depth);
+                db.cmp(&da).then(a.0.cmp(&b.0))
+            });
+            for (module, items) in groups {
+                let expanded = self.top_expanded.contains(&module);
+                let chevron = if expanded { "▾ " } else { "▸ " };
+                let max_depth = items.first().map_or(0, |i| i.depth);
+                let count = items.len();
+                top.rows.push(Row {
+                    spans: vec![
+                        (chevron.into(), Style::new().fg(Color::Cyan)),
+                        (module.clone(), bold()),
+                        (format!("  theorems: {count} - max depth: {max_depth}"), dim()),
+                    ],
+                    action: Some(Action::ToggleModule(module)),
+                });
+                if expanded {
+                    for it in items {
+                        top.rows.push(self.link(it, Some(format!("  {:>3} ", it.depth))));
+                    }
+                }
+            }
+        } else {
+            for it in roots {
+                top.rows.push(self.link(it, Some(format!("{:>3} ", it.depth))));
+            }
         }
 
         let mut attention = Panel { title: "Needs attention".into(), ..Panel::default() };
@@ -1646,6 +1707,33 @@ impl App {
 
     // -- Doing things ---------------------------------------------------------------------
 
+    fn focused_action(&self) -> Option<Action> {
+        let (p, row) = self.focus;
+        self.panels.get(p).and_then(|p| p.rows.get(row)).and_then(|r| r.action.clone())
+    }
+
+    fn focus_action(&mut self, p: usize, target: &Action) -> bool {
+        let Some(panel) = self.panels.get_mut(p) else { return false };
+        let Some(now) = panel.rows.iter().position(|r| r.action.as_ref() == Some(target)) else {
+            return false;
+        };
+        self.focus = (p, now);
+        let height = panel.inner.height.max(1) as usize;
+        if now < panel.scroll {
+            panel.scroll = now.saturating_sub(1);
+        } else if now >= panel.scroll + height {
+            panel.scroll = now + 1 - height;
+        }
+        true
+    }
+
+    fn focus_top(&mut self, p: usize) {
+        self.focus_first(p);
+        if let Some(panel) = self.panels.get_mut(p) {
+            panel.scroll = 0;
+        }
+    }
+
     fn act(&mut self, action: Action) {
         match action {
             Action::Open(id) => self.go(View::Decl(id)),
@@ -1660,6 +1748,86 @@ impl App {
             Action::ToggleOutside => {
                 self.show_outside = !self.show_outside;
                 self.rebuild();
+            }
+            Action::ToggleModule(module) => {
+                if !self.top_expanded.remove(&module) {
+                    self.top_expanded.insert(module.clone());
+                }
+                self.rebuild();
+                self.focus_action(0, &Action::ToggleModule(module));
+            }
+            Action::ToggleAllModules => {
+                if !matches!(self.view(), View::Home) || !self.top_by_module {
+                    return;
+                }
+                let chosen = (self.focus.0 == 0).then(|| self.focused_action()).flatten();
+                let collapsing = !self.top_expanded.is_empty();
+                if collapsing {
+                    self.top_expanded.clear();
+                } else {
+                    for it in &self.index {
+                        if it.kind == "theorem" && it.users == 0 {
+                            self.top_expanded.insert(self.module_name(it));
+                        }
+                    }
+                }
+                self.rebuild();
+                if self.focus.0 == 0 {
+                    let target = match chosen {
+                        Some(Action::Open(ref id)) if collapsing => self
+                            .index
+                            .iter()
+                            .find(|i| &i.id == id)
+                            .map(|i| Action::ToggleModule(self.module_name(i))),
+                        other => other,
+                    };
+                    if !target.is_some_and(|t| self.focus_action(0, &t)) {
+                        self.focus_top(0);
+                    }
+                }
+            }
+            Action::ToggleTopGrouping => {
+                if !matches!(self.view(), View::Home) {
+                    return;
+                }
+                let chosen = (self.focus.0 == 0).then(|| self.focused_action()).flatten();
+                self.top_by_module = !self.top_by_module;
+                self.rebuild();
+                if self.focus.0 == 0 {
+                    let restored = match chosen {
+                        Some(Action::Open(ref id)) => {
+                            self.focus_action(0, &Action::Open(id.clone()))
+                                || self
+                                    .index
+                                    .iter()
+                                    .find(|i| &i.id == id)
+                                    .map(|i| Action::ToggleModule(self.module_name(i)))
+                                    .is_some_and(|t| self.focus_action(0, &t))
+                        }
+                        Some(Action::ToggleModule(ref module)) => self
+                            .panels
+                            .first()
+                            .and_then(|p| {
+                                p.rows.iter().find_map(|r| match &r.action {
+                                    Some(Action::Open(id))
+                                        if self
+                                            .index
+                                            .iter()
+                                            .find(|i| &i.id == id)
+                                            .is_some_and(|i| self.module_name(i) == *module) =>
+                                    {
+                                        Some(Action::Open(id.clone()))
+                                    }
+                                    _ => None,
+                                })
+                            })
+                            .is_some_and(|t| self.focus_action(0, &t)),
+                        _ => false,
+                    };
+                    if !restored {
+                        self.focus_top(0);
+                    }
+                }
             }
             Action::Judge(choice) => self.judge(choice),
             Action::ChatToggle => {
@@ -1715,20 +1883,11 @@ impl App {
         };
         // The lists are in order of verdict, so the axiom may have moved: the choice stays
         // on it.
-        let (p, row) = self.focus;
-        let chosen = self.panels.get(p).and_then(|p| p.rows.get(row)).and_then(|r| r.action.clone());
+        let p = self.focus.0;
+        let chosen = self.focused_action();
         self.rebuild();
-        if let (Some(Action::Open(id)), Some(panel)) = (chosen, self.panels.get_mut(p)) {
-            let now = panel.rows.iter().position(|r| matches!(&r.action, Some(Action::Open(i)) if *i == id));
-            if let Some(now) = now {
-                self.focus.1 = now;
-                let height = panel.inner.height.max(1) as usize;
-                if now < panel.scroll {
-                    panel.scroll = now.saturating_sub(1);
-                } else if now >= panel.scroll + height {
-                    panel.scroll = now + 1 - height;
-                }
-            }
+        if let Some(target @ Action::Open(_)) = chosen {
+            self.focus_action(p, &target);
         }
     }
 
@@ -1809,6 +1968,8 @@ impl App {
             KeyCode::Char('g') => self.act(Action::Home),
             KeyCode::Char('o') => self.act(Action::Editor),
             KeyCode::Char('a') => self.act(Action::ToggleOutside),
+            KeyCode::Char('m') => self.act(Action::ToggleTopGrouping),
+            KeyCode::Char('z') => self.act(Action::ToggleAllModules),
             KeyCode::Char('y') => self.judge(Some(true)),
             KeyCode::Char('n') => self.judge(Some(false)),
             KeyCode::Char('u') => self.judge(None),
@@ -2047,7 +2208,7 @@ impl App {
             _ if in_chat => " Enter: send · Esc: back to the proofs · ↑↓: scroll · ^P: move the chat · ^T: close it",
             View::Search { .. } => " type to filter · ↑↓ choose · Enter open · Tab kind · Esc back · ^T chat",
             View::Decl(_) => " click or ↑↓ Enter: open · Tab: panel · ←/→: back/forward · o: editor · a: outside · y/n/u: judge an axiom · /: search · c: chat · q: quit",
-            View::Home => " click or ↑↓ Enter: open · Tab: panel · y/n/u: judge an axiom · /: search · c: chat · q: quit",
+            View::Home => " click/Enter: open or fold · m: module/flat · z: fold all · Tab: panel · y/n/u: judge · /: search · c: chat · q: quit",
         };
         // What was last said comes first: the keys can fill the line.
         let mut footer = Vec::new();
@@ -2206,5 +2367,170 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("lean-atlas: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app(items: Vec<Item>) -> App {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let server = Server {
+            child,
+            stdin,
+            stdout,
+            notes: Arc::new(Mutex::new(Vec::new())),
+            next: 0,
+        };
+        let by_name = items.iter().enumerate().map(|(i, it)| (it.name.clone(), i)).collect();
+        let mut app = App {
+            server,
+            root: PathBuf::from("/tmp/proj"),
+            index: items,
+            by_name,
+            history: vec![View::Home],
+            pos: 0,
+            decl: None,
+            source: Vec::new(),
+            show_outside: false,
+            top_by_module: false,
+            top_expanded: HashSet::new(),
+            panels: Vec::new(),
+            focus: (0, 0),
+            size: (120, 40),
+            header_hits: Vec::new(),
+            chat: Chat::new(),
+            policy: Policy {
+                path: PathBuf::from("/tmp/axioms.json"),
+                project: "/tmp/proj".into(),
+                choices: json!({}),
+                broken: None,
+            },
+            status: String::new(),
+            quit: false,
+        };
+        app.rebuild();
+        app.focus_first(0);
+        app
+    }
+
+    fn thm(module: &str, name: &str, depth: u64, line: u64, users: u64) -> Item {
+        Item {
+            id: json!([module, name]),
+            name: format!("{module}.{name}"),
+            kind: "theorem".into(),
+            module: module.into(),
+            file: format!("/tmp/proj/{}.lean", module.replace('.', "/")),
+            line,
+            users,
+            depth,
+            sorry: false,
+            class: String::new(),
+            rule: String::new(),
+            compiled: String::new(),
+        }
+    }
+
+    fn render_lines(app: &mut App) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(app.size.0, app.size.1)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        (0..app.size.1)
+            .map(|y| (0..app.size.0).map(|x| buf[(x, y)].symbol()).collect::<String>().trim_end().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn fold_top_level_by_module() {
+        let mut app = test_app(vec![
+            thm("ModA", "thm1", 5, 10, 0),
+            thm("ModA", "thm2", 2, 20, 0),
+            thm("ModB", "thm1", 8, 5, 0),
+            thm("ModA", "helper", 1, 3, 2), // used -> not top-level
+        ]);
+
+        // Starts flat, deepest first.
+        let screen = render_lines(&mut app).join("\n");
+        assert!(!screen.contains("▸ ModB"), "{screen}");
+        assert!(screen.find("ModB.thm1").unwrap() < screen.find("ModA.thm1").unwrap(), "{screen}");
+
+        // `m` groups by module: collapsed, ordered by max depth descending (ModB before ModA).
+        app.on_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        let screen = render_lines(&mut app).join("\n");
+        assert!(screen.contains("▸ ModB  theorems: 1 - max depth: 8"), "{screen}");
+        assert!(screen.contains("▸ ModA  theorems: 2 - max depth: 5"), "{screen}");
+        assert!(!screen.contains("ModB.thm1"), "{screen}");
+        assert!(!screen.contains("ModA.thm1"), "{screen}");
+        assert!(screen.find("▸ ModB").unwrap() < screen.find("▸ ModA").unwrap());
+
+        // Enter expands focused module (ModB) and keeps focus on ModB.
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let screen = render_lines(&mut app).join("\n");
+        assert!(screen.contains("▾ ModB  theorems: 1 - max depth: 8"), "{screen}");
+        assert!(screen.contains("ModB.thm1"), "{screen}");
+        assert!(!screen.contains("ModA.thm1"), "{screen}");
+        assert_eq!(
+            app.panels[0].rows[app.focus.1].action,
+            Some(Action::ToggleModule("ModB".into()))
+        );
+
+        // `z` collapses all when at least one module is expanded.
+        app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        let screen = render_lines(&mut app).join("\n");
+        assert!(screen.contains("▸ ModB"), "{screen}");
+        assert!(!screen.contains("ModB.thm1"), "{screen}");
+
+        // `z` again expands all modules.
+        app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        let screen = render_lines(&mut app).join("\n");
+        let top_text: String = app.panels[0]
+            .rows
+            .iter()
+            .map(|r| r.spans.iter().map(|(s, _)| s.as_str()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("▾ ModB"), "{screen}");
+        assert!(screen.contains("▾ ModA"), "{screen}");
+        assert!(top_text.contains("ModB.thm1"), "{top_text}");
+        assert!(top_text.contains("ModA.thm1"), "{top_text}");
+        assert!(top_text.contains("ModA.thm2"), "{top_text}");
+        assert!(!top_text.contains("ModA.helper"), "{top_text}");
+        assert!(screen.contains("q: quit"), "{screen}");
+
+        // Move focus onto ModB.thm1, then collapse all -> focus lands on parent ModB.
+        app.step(true);
+        assert_eq!(
+            app.panels[0].rows[app.focus.1].action,
+            Some(Action::Open(json!(["ModB", "thm1"])))
+        );
+        app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        assert_eq!(
+            app.panels[0].rows[app.focus.1].action,
+            Some(Action::ToggleModule("ModB".into()))
+        );
+
+        // Move focus onto ModA, switch to flat mode -> focus lands on ModA's deepest theorem.
+        app.step(true);
+        assert_eq!(app.focused_action(), Some(Action::ToggleModule("ModA".into())));
+        app.on_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        let screen = render_lines(&mut app).join("\n");
+        assert!(!screen.contains("▸ ModB"), "{screen}");
+        assert!(screen.contains("ModB.thm1"), "{screen}");
+        assert!(screen.contains("ModA.thm1"), "{screen}");
+        assert_eq!(app.focused_action(), Some(Action::Open(json!(["ModA", "thm1"]))));
+
+        // Switching back to grouped mode returns focus to ModA.
+        app.on_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        let screen = render_lines(&mut app).join("\n");
+        assert!(screen.contains("▸ ModB"), "{screen}");
+        assert_eq!(app.focused_action(), Some(Action::ToggleModule("ModA".into())));
     }
 }

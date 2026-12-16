@@ -30,6 +30,8 @@ it depends on and what uses it; each of those opens in turn.
 | `g` | the overview |
 | `o` | open the declaration in the editor (`cursor` or `code`; set `LEAN_ATLAS_EDITOR` for another) |
 | `a` | show what comes from outside the project |
+| `m` | group top-level results by module, or show them flat |
+| `z` | expand or collapse all modules in top-level results |
 | `y`, `n`, `u` | accept the chosen axiom, reject it, or go back to the default |
 | `c` | open the chat and type in it |
 | Ctrl+T | open or close the chat |
