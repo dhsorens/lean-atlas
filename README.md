@@ -34,6 +34,7 @@ it depends on and what uses it; each of those opens in turn.
 | `a` | show what comes from outside the project |
 | `m` | group top-level results by module, or show them flat |
 | `z` | expand or collapse all modules in top-level results |
+| `x` | where modules cannot be loaded together, load the project again with the other side |
 | `s` | show on the overview only the module of the chosen row; Esc widens it a folder at a time |
 | `y`, `n`, `u` | accept the chosen axiom, reject it, or go back to the default |
 | `c` | open the chat and type in it |
@@ -121,7 +122,9 @@ What follows from that:
 - Modules that are not built, or that import one that is not, are left out, and the command
   says how many.
 - Two modules that declare the same name (two programs, each with a `main`) cannot be loaded
-  together; one is left out.
+  together. The one more of the project uses is kept, and what uses the other is left out:
+  `x` in the app loads the project again with the other kept, and `--keep <module>` chooses
+  from the start, by a module that clashes or one that uses it.
 - Proofs the elaborator set aside (`foo._proof_1`), matchers and equation lemmas are read as
   part of the declaration they were made for.
 

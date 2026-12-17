@@ -41,7 +41,9 @@ struct Server {
 }
 
 impl Server {
-    fn start(root: &Path) -> Result<Server, String> {
+    /// Starts the script in the project. Where modules cannot be loaded together, the side of
+    /// each module in `keep` is kept.
+    fn start(root: &Path, keep: &[String]) -> Result<Server, String> {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
         let cache = std::env::var("XDG_CACHE_HOME")
             .map(PathBuf::from)
@@ -54,6 +56,7 @@ impl Server {
             .args(["env", "lean", "--run"])
             .arg(&script)
             .arg("serve")
+            .args(keep.iter().flat_map(|m| ["--keep", m.as_str()]))
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -519,6 +522,170 @@ fn listen(out: ChildStdout, to: Sender<Heard>) {
     let _ = to.send(Heard::End);
 }
 
+/// A paragraph of a docstring as pieces of text in their styles: `code`, **strong** and
+/// *emphasis* are shown as such, without the marks.
+fn inline_markdown(s: &str) -> Vec<(String, Style)> {
+    let (mut code, mut strong, mut emphasis) = (false, false, false);
+    let style = |code: bool, strong: bool, emphasis: bool| {
+        let mut style = if code { Style::new().fg(Color::Cyan) } else { Style::new() };
+        if strong {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        if emphasis {
+            style = style.add_modifier(Modifier::ITALIC);
+        }
+        style
+    };
+    let mut pieces: Vec<(String, Style)> = Vec::new();
+    let mut piece = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        let next = chars.peek().copied();
+        // A star with a space after it, outside emphasis, is a star: `a * b` outside code.
+        let mark = match c {
+            '`' => true,
+            '*' if !code && next == Some('*') => true,
+            '*' if !code => emphasis || next.is_some_and(|n| !n.is_whitespace()),
+            _ => false,
+        };
+        if !mark {
+            piece.push(c);
+            continue;
+        }
+        if !piece.is_empty() {
+            pieces.push((std::mem::take(&mut piece), style(code, strong, emphasis)));
+        }
+        match c {
+            '`' => code = !code,
+            _ if next == Some('*') => {
+                chars.next();
+                strong = !strong;
+            }
+            _ => emphasis = !emphasis,
+        }
+    }
+    if !piece.is_empty() {
+        pieces.push((piece, style(code, strong, emphasis)));
+    }
+    pieces
+}
+
+/// Styled text set in lines no wider than `width`, the first after `first` and the rest after
+/// as many spaces. Text not parted by a space stays together, as `` `f`, `` does.
+fn wrap_styled(pieces: &[(String, Style)], width: usize, first: &str) -> Vec<Row> {
+    // Words, each made of the pieces of text in it.
+    let mut words: Vec<Vec<(String, Style)>> = Vec::new();
+    let mut open = false;
+    for (text, style) in pieces {
+        for (i, part) in text.split(' ').enumerate() {
+            if i > 0 {
+                open = false;
+            }
+            if part.is_empty() {
+                continue;
+            }
+            match words.last_mut() {
+                Some(word) if open => word.push((part.to_string(), *style)),
+                _ => words.push(vec![(part.to_string(), *style)]),
+            }
+            open = true;
+        }
+    }
+    let indent = " ".repeat(first.chars().count());
+    let mut rows = Vec::new();
+    let mut line: Vec<(String, Style)> = vec![(first.to_string(), Style::new())];
+    let mut used = indent.len();
+    let mut empty = true;
+    for word in words {
+        let length: usize = word.iter().map(|(t, _)| t.chars().count()).sum();
+        if !empty && used + 1 + length > width {
+            rows.push(Row { spans: std::mem::replace(&mut line, vec![(indent.clone(), Style::new())]), action: None });
+            used = indent.len();
+            empty = true;
+        }
+        if !empty {
+            line.push((" ".into(), Style::new()));
+            used += 1;
+        }
+        used += length;
+        line.extend(word);
+        empty = false;
+    }
+    if !empty {
+        rows.push(Row { spans: line, action: None });
+    }
+    rows
+}
+
+/// A docstring as rows to read: paragraphs set to the width, list items with a bullet,
+/// headings in bold, and code blocks as written.
+fn doc_rows(doc: &str, width: usize) -> Vec<Row> {
+    let width = width.max(20);
+    let mut rows: Vec<Row> = Vec::new();
+    // The paragraph or list item being read, and the bullet it is set after.
+    let mut block: Vec<&str> = Vec::new();
+    let mut bullet = String::new();
+    let end_block = |rows: &mut Vec<Row>, block: &mut Vec<&str>, bullet: &mut String| {
+        if !block.is_empty() {
+            rows.extend(wrap_styled(&inline_markdown(&block.join(" ")), width, bullet));
+            block.clear();
+            bullet.clear();
+        }
+    };
+    let mut fenced = false;
+    for line in doc.trim().lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            end_block(&mut rows, &mut block, &mut bullet);
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            let shown: String = line.chars().take(width.saturating_sub(2)).collect();
+            rows.push(Row::styled(format!("  {shown}"), Style::new().fg(Color::Cyan)));
+            continue;
+        }
+        if trimmed.is_empty() {
+            end_block(&mut rows, &mut block, &mut bullet);
+            if rows.last().is_some_and(|r| !r.spans.is_empty()) {
+                rows.push(Row::blank());
+            }
+            continue;
+        }
+        if let Some(heading) = trimmed.strip_prefix('#') {
+            end_block(&mut rows, &mut block, &mut bullet);
+            let pieces: Vec<(String, Style)> = inline_markdown(heading.trim_start_matches('#').trim())
+                .into_iter()
+                .map(|(t, s)| (t, s.add_modifier(Modifier::BOLD)))
+                .collect();
+            rows.extend(wrap_styled(&pieces, width, ""));
+            continue;
+        }
+        // A list item: `- `, `* `, `+ `, or a number and a dot.
+        let numbered = trimmed
+            .split_once(". ")
+            .filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            .map(|(n, rest)| (format!("{n}. "), rest));
+        let item = match trimmed.split_at_checked(2) {
+            Some(("- " | "* " | "+ ", rest)) => Some(("• ".to_string(), rest)),
+            _ => numbered,
+        };
+        if let Some((mark, rest)) = item {
+            end_block(&mut rows, &mut block, &mut bullet);
+            let depth = line.len() - line.trim_start().len();
+            bullet = format!("{}{mark}", " ".repeat(depth.min(8)));
+            block.push(rest);
+            continue;
+        }
+        block.push(trimmed);
+    }
+    end_block(&mut rows, &mut block, &mut bullet);
+    while rows.last().is_some_and(|r| r.spans.is_empty()) {
+        rows.pop();
+    }
+    rows
+}
+
 /// Text set in lines no wider than `width`, keeping its own line breaks and indentation.
 fn wrap_as_written(s: &str, width: usize) -> Vec<String> {
     let width = width.max(8);
@@ -568,6 +735,8 @@ enum Action {
     ToggleModule(String),
     ToggleAllModules,
     ToggleTopGrouping,
+    /// Load the project again with the other side of a clash kept.
+    SwitchSide,
     /// Show on the overview only what is in this module, or the folder of modules.
     Scope(String),
     /// Accept or reject an axiom, or with `None` go back to the default.
@@ -577,6 +746,13 @@ enum Action {
     /// Empty the chat and start a new conversation.
     ChatClear,
     Quit,
+}
+
+/// Modules that could not be loaded together: the one kept, and the others, which the modules
+/// that use them were left out with.
+struct Clash {
+    kept: String,
+    others: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -638,6 +814,11 @@ struct App {
     show_outside: bool,
     top_by_module: bool,
     top_expanded: HashSet<String>,
+    /// The modules whose side is kept where modules cannot be loaded together.
+    keep: Vec<String>,
+    clashes: Vec<Clash>,
+    /// The `keep` to load the project again with, once the screen says so.
+    reload: Option<Vec<String>>,
     /// The module, or folder of modules, the overview is narrowed to.
     scope: Option<String>,
     panels: Vec<Panel>,
@@ -694,7 +875,7 @@ fn wrap(s: &str, width: usize) -> Vec<String> {
 }
 
 impl App {
-    fn new(server: Server, root: PathBuf) -> Result<App, String> {
+    fn new(server: Server, root: PathBuf, keep: Vec<String>) -> Result<App, String> {
         let mut app = App {
             server,
             policy: Policy::load(&root),
@@ -708,6 +889,9 @@ impl App {
             show_outside: false,
             top_by_module: false,
             top_expanded: HashSet::new(),
+            keep: Vec::new(),
+            clashes: Vec::new(),
+            reload: None,
             scope: None,
             panels: Vec::new(),
             focus: (0, 0),
@@ -717,14 +901,60 @@ impl App {
             status: String::new(),
             quit: false,
         };
-        let index = app.server.ask(json!({"cmd": "index"}))?;
-        app.index = index.as_array().map(|a| a.iter().map(item).collect()).unwrap_or_default();
-        app.by_name =
-            app.index.iter().enumerate().map(|(i, it)| (it.name.clone(), i)).collect();
-        if let Some(note) = app.server.notes.lock().unwrap().last() {
-            app.status = note.clone();
-        }
+        app.keep = keep;
+        app.read_project()?;
         Ok(app)
+    }
+
+    /// Asks the script for the project's declarations and what it could not load together.
+    fn read_project(&mut self) -> Result<(), String> {
+        let index = self.server.ask(json!({"cmd": "index"}))?;
+        self.index = index.as_array().map(|a| a.iter().map(item).collect()).unwrap_or_default();
+        self.by_name =
+            self.index.iter().enumerate().map(|(i, it)| (it.name.clone(), i)).collect();
+        let clashes = self.server.ask(json!({"cmd": "clashes"}))?;
+        let names = |v: &Value| -> Vec<String> {
+            v.as_array().map(|a| a.iter().filter_map(|m| m.as_str().map(String::from)).collect()).unwrap_or_default()
+        };
+        self.clashes = clashes
+            .as_array()
+            .map(|a| a.iter().map(|c| Clash { kept: text(c, "kept"), others: names(&c["others"]) }).collect())
+            .unwrap_or_default();
+        if let Some(note) = self.server.notes.lock().unwrap().last() {
+            self.status = note.clone();
+        }
+        Ok(())
+    }
+
+    /// Asks for the project to be loaded again with the next side of the first clash kept.
+    fn switch_side(&mut self) {
+        let Some(clash) = self.clashes.first() else {
+            self.status = "every module is loaded: there is no other side".into();
+            return;
+        };
+        let sides: Vec<&String> = std::iter::once(&clash.kept).chain(&clash.others).collect();
+        let next = sides[1 % sides.len()].clone();
+        let mut keep: Vec<String> = self.keep.iter().filter(|m| !sides.contains(m)).cloned().collect();
+        keep.push(next.clone());
+        self.status = format!("loading the project again with {next} kept ...");
+        self.reload = Some(keep);
+    }
+
+    /// Loads the project again. The script running now stops first: two at once would hold
+    /// the project twice in memory.
+    fn restart(&mut self, keep: Vec<String>) -> Result<(), String> {
+        let _ = self.server.child.kill();
+        let _ = self.server.child.wait();
+        self.server = Server::start(&self.root, &keep)?;
+        self.keep = keep;
+        self.read_project()?;
+        self.history = vec![View::Home];
+        self.pos = 0;
+        self.scope = None;
+        self.top_expanded.clear();
+        self.load();
+        self.focus_top(0);
+        Ok(())
     }
 
     fn project(&self) -> String {
@@ -1061,6 +1291,20 @@ impl App {
         }
 
         let mut attention = Panel { title: "Needs attention".into(), ..Panel::default() };
+        // Only the first clash switches: the others are listed so that what is missing is said.
+        for (i, clash) in self.clashes.iter().enumerate() {
+            let mut spans = vec![
+                ("Not loaded: ".into(), Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                (format!("what uses {}", clash.others.join(", ")), Style::new()),
+            ];
+            if i == 0 {
+                spans.push(("  x: switch".into(), Style::new().fg(Color::Cyan)));
+            }
+            attention.rows.push(Row { spans, action: (i == 0).then_some(Action::SwitchSide) });
+        }
+        if !self.clashes.is_empty() {
+            attention.rows.push(Row::blank());
+        }
         let sorries: Vec<&Item> = self.index.iter().filter(|i| i.sorry && self.in_scope(i)).collect();
         let compiled: Vec<&Item> = self
             .index
@@ -1284,9 +1528,9 @@ impl App {
                 rows.extend(wrap(&about, width).into_iter().map(Row::plain));
             }
         }
-        if let Some(doc) = d["doc"].as_str() {
+        if let Some(doc) = d["doc"].as_str().filter(|d| !d.trim().is_empty()) {
             rows.push(Row::blank());
-            rows.extend(wrap(doc.trim(), width).into_iter().map(|l| Row::styled(l, dim())));
+            rows.extend(doc_rows(doc, width));
         }
         let push_block = |rows: &mut Vec<Row>, label: Option<String>, body: &str| {
             let mut first = true;
@@ -1968,6 +2212,7 @@ impl App {
                     }
                 }
             }
+            Action::SwitchSide => self.switch_side(),
             Action::ToggleTopGrouping => {
                 if !matches!(self.view(), View::Home) {
                     return;
@@ -2165,6 +2410,7 @@ impl App {
             KeyCode::Char('a') => self.act(Action::ToggleOutside),
             KeyCode::Char('m') => self.act(Action::ToggleTopGrouping),
             KeyCode::Char('z') => self.act(Action::ToggleAllModules),
+            KeyCode::Char('x') => self.act(Action::SwitchSide),
             KeyCode::Char('s') => {
                 if let Some(module) = self.focused_module() {
                     self.act(Action::Scope(module));
@@ -2503,6 +2749,9 @@ fn snapshot(app: &mut App, size: &str, steps: &[String]) -> Result<(), String> {
         for event in events {
             app.on_event(event);
         }
+        if let Some(keep) = app.reload.take() {
+            app.restart(keep)?;
+        }
         terminal.draw(|f| app.draw(f)).map_err(|e| e.to_string())?;
     }
     let buffer = terminal.backend().buffer();
@@ -2514,10 +2763,17 @@ fn snapshot(app: &mut App, size: &str, steps: &[String]) -> Result<(), String> {
 }
 
 fn run() -> Result<(), String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("usage: lean-atlas [target]\n\nOpens the project the working directory is in. A target is File.lean:line,\na name, or the end of a name; without one, the overview opens.");
+        println!("usage: lean-atlas [--keep module]... [target]\n\nOpens the project the working directory is in. A target is File.lean:line,\na name, or the end of a name; without one, the overview opens.\n\nWhere modules cannot be loaded together, --keep keeps the side of the module named: one\nthat clashes, or one that uses it. In the app, x switches sides.");
         return Ok(());
+    }
+    // The modules after each `--keep`, which go to the script.
+    let mut keep = Vec::new();
+    while let Some(i) = args.iter().position(|a| a == "--keep") {
+        let module = args.get(i + 1).cloned().ok_or("--keep needs a module")?;
+        keep.push(module);
+        args.drain(i..i + 2);
     }
     let root = project_root()?;
     let snap = args.iter().position(|a| a == "--snapshot");
@@ -2528,7 +2784,7 @@ fn run() -> Result<(), String> {
     if snap.is_none() {
         eprintln!("lean-atlas: loading {} ...", root.display());
     }
-    let mut app = App::new(Server::start(&root)?, root)?;
+    let mut app = App::new(Server::start(&root, &keep)?, root, keep)?;
     if let Some(target) = target {
         let found = app.server.ask(json!({"cmd": "show", "target": target, "width": 40}))?;
         app.history.push(View::Decl(found["id"].clone()));
@@ -2559,6 +2815,15 @@ fn run() -> Result<(), String> {
             }
         }
         app.hear();
+        // The screen says the project is loading before it is.
+        if let Some(keep) = app.reload.take() {
+            if let Err(e) = terminal.draw(|f| app.draw(f)) {
+                break Err(e.to_string());
+            }
+            if let Err(e) = app.restart(keep) {
+                break Err(e);
+            }
+        }
         if app.quit {
             break Ok(());
         }
@@ -2608,6 +2873,9 @@ mod tests {
             show_outside: false,
             top_by_module: false,
             top_expanded: HashSet::new(),
+            keep: Vec::new(),
+            clashes: Vec::new(),
+            reload: None,
             scope: None,
             panels: Vec::new(),
             focus: (0, 0),
@@ -2800,7 +3068,7 @@ mod tests {
     fn search_by_module_and_name() {
         let named = |module: &str, name: &str| Item { name: name.into(), ..thm(module, "x", 1, 1, 1, 0) };
         let app = test_app(vec![
-            named("ProverAsm.Transcript.Arm", "ProverAsm.Transcript.Arm.theorems_hold"),
+            named("Proj.Sub.Arm", "Proj.Sub.Arm.main_result"),
             named("Kraken.X64.Examples.Examples", "move_2_regs_to_heap_correct"),
             named("Kraken.X64.Sep", "Sep.load_sep"),
         ]);
@@ -2809,15 +3077,65 @@ mod tests {
         assert_eq!(
             paths,
             [
-                "ProverAsm.Transcript.Arm.theorems_hold",
+                "Proj.Sub.Arm.main_result",
                 "Kraken.X64.Examples.Examples.move_2_regs_to_heap_correct",
                 "Kraken.X64.Sep.load_sep",
             ]
         );
-        assert_eq!(found("ProverAsm.Transcript.Arm.theorems_hold"), ["ProverAsm.Transcript.Arm.theorems_hold"]);
+        assert_eq!(found("Proj.Sub.Arm.main_result"), ["Proj.Sub.Arm.main_result"]);
         assert_eq!(found("Examples.move_2"), ["move_2_regs_to_heap_correct"]);
         assert_eq!(found("x64.sep.load"), ["Sep.load_sep"]);
         assert_eq!(found("x64 heap"), ["move_2_regs_to_heap_correct"]);
         assert!(found("Arm.move").is_empty());
+    }
+
+    #[test]
+    fn switch_sides() {
+        let mut app = test_app(vec![thm("A", "t", 1, 1, 1, 0)]);
+        app.switch_side();
+        assert_eq!(app.reload, None);
+        app.clashes = vec![Clash { kept: "X64".into(), others: vec!["Arm".into()] }];
+        app.keep = vec!["Other".into(), "X64".into()];
+        app.rebuild();
+        let row = &app.panels[1].rows[0];
+        assert_eq!(row.action, Some(Action::SwitchSide));
+        // The other side replaces this one; what is kept elsewhere stays.
+        app.act(Action::SwitchSide);
+        assert_eq!(app.reload.take(), Some(vec!["Other".to_string(), "Arm".to_string()]));
+        // With the other side loaded, the switch goes back.
+        app.clashes = vec![Clash { kept: "Arm".into(), others: vec!["X64".into()] }];
+        app.keep = vec!["Other".into(), "Arm".into()];
+        app.switch_side();
+        assert_eq!(app.reload, Some(vec!["Other".to_string(), "X64".to_string()]));
+    }
+
+    #[test]
+    fn docstrings_read_as_text() {
+        let as_text = |rows: &[Row]| -> Vec<String> {
+            rows.iter().map(|r| r.spans.iter().map(|(t, _)| t.as_str()).collect::<String>()).collect()
+        };
+        let doc = "**The end theorems hold.** For `f x`, see\n`g`.\n\n- one *thing*\n  goes on\n- `two`\n\n# Notes\n```\nlet  x := 1\n```\nand a * b.";
+        let rows = doc_rows(doc, 30);
+        assert_eq!(
+            as_text(&rows),
+            [
+                "The end theorems hold. For f",
+                "x, see g.",
+                "",
+                "• one thing goes on",
+                "• two",
+                "",
+                "Notes",
+                "  let  x := 1",
+                "and a * b.",
+            ]
+        );
+        // The marks are gone, and the text keeps the style they gave it.
+        let strong = rows[0].spans.iter().find(|(t, _)| t == "The").unwrap().1;
+        assert!(strong.add_modifier.contains(Modifier::BOLD));
+        let code = rows[1].spans.iter().find(|(t, _)| t == "g").unwrap().1;
+        assert_eq!(code.fg, Some(Color::Cyan));
+        let plain = rows[1].spans.iter().find(|(t, _)| t == ", see" || t == ",").unwrap().1;
+        assert_eq!(plain.fg, None);
     }
 }

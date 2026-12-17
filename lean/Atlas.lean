@@ -48,6 +48,9 @@ structure Ctx where
   files : IO.Ref (Std.HashMap Name (Option String))
   /-- For each declaration of the project, the declarations of the project that use it. -/
   usedBy : IO.Ref (Option (Std.HashMap Name NameSet))
+  /-- Where modules could not be loaded together: the module kept, the others, and the name
+  they all declare. -/
+  clashes : Array (Name × Array Name × String) := #[]
 
 abbrev M := ReaderT Ctx IO
 
@@ -546,17 +549,19 @@ name (programs each with a `main`, or two libraries that cannot be used at once)
 them is kept, the one most of the project uses, and the modules of the project that use any of
 the others are left out. Project modules that declare the name are all settled at once, so
 that a project with many programs is not loaded again for each. -/
-partial def importLoadable (built : Array Name) : IO (Environment × Array Name × Array String) := do
+partial def importLoadable (built : Array Name) (keep : NameSet := {}) :
+    IO (Environment × Array Name × Array String × Array (Name × Array Name × String)) := do
   let info ← readProjectInfo built
   let seen ← IO.mkRef info.allImports
-  let rec go (without : NameSet) (said : Array String) :
-      IO (Environment × Array Name × Array String) := do
+  let rec go (without : NameSet) (said : Array String)
+      (clashes : Array (Name × Array Name × String)) :
+      IO (Environment × Array Name × Array String × Array (Name × Array Name × String)) := do
     let mods := loadable built info without
     let imports := mods.map fun m => ({ module := m, importAll := true } : Import)
     -- Each import clears the flag when it ends.
     unsafe enableInitializersExecution
     try
-      return (← importModules imports {} (loadExts := true), mods, said)
+      return (← importModules imports {} (loadExts := true), mods, said, clashes)
     catch e =>
       let some (a, b, decl?) := clash? (toString e) | throw e
       let users (goal : Name) : IO (Array Name) := do
@@ -585,9 +590,12 @@ partial def importLoadable (built : Array Name) : IO (Environment × Array Name 
           let some other := clashers.find? (· != m) | throw e
           pure (other, "which the project does not use", #[(m, us)])
         | first :: rest =>
-          let best := rest.foldl (fun x y => if y.2.size > x.2.size then y else x) first
+          -- One asked for with `--keep`, or used by one asked for, goes first.
+          let asked := ranked.find? fun (m, us) => keep.contains m || us.any keep.contains
+          let best := asked.getD (rest.foldl (fun x y => if y.2.size > x.2.size then y else x) first)
           let dropped := ranked.filter (·.1 != best.1)
-          let why := if dropped.all (·.2.size < best.2.size) then "which more of the project uses"
+          let why := if asked.isSome then "as asked with --keep"
+            else if dropped.all (·.2.size < best.2.size) then "which more of the project uses"
             else "which no less of the project uses"
           pure (best.1, why, dropped)
       let drop := dropped.foldl (fun s (_, us) => us.foldl (·.insert ·) s) ({} : NameSet)
@@ -603,10 +611,13 @@ partial def importLoadable (built : Array Name) : IO (Environment × Array Name 
           s!"{clashers.size} modules declare {what}, and only one can be loaded: {kept} is \
             kept, {why}. {drop.size} modules that use the others are left out: \
             {others.extract 0 5}{if others.size > 5 then " ..." else ""}"
-      go (drop.toArray.foldl (·.insert ·) without) (said.push note)
-  go {} #[]
+      let note := match others.toList with
+        | [other] => s!"{note}; --keep {other} keeps its side instead"
+        | _ => s!"{note}; --keep with one of them keeps its side instead"
+      go (drop.toArray.foldl (·.insert ·) without) (said.push note) (clashes.push (kept, others, what))
+  go {} #[] #[]
 
-def load : IO Ctx := do
+def load (keep : NameSet := {}) : IO Ctx := do
   let sysroot ← findSysroot
   initSearchPath sysroot
   let sysroot := (← IO.FS.realPath sysroot).toString
@@ -628,7 +639,7 @@ def load : IO Ctx := do
     IO.eprintln s!"lean-atlas: {stale.size} built modules have no source file any more and are left \
       out: {stale.extract 0 5}{if stale.size > 5 then " ..." else ""}"
     roots := current
-  let (env, loaded, said) ← importLoadable roots
+  let (env, loaded, said, clashes) ← importLoadable roots keep
   for note in said do IO.eprintln s!"lean-atlas: {note}"
   if loaded.size < roots.size then
     let missing := roots.filter (!loaded.contains ·)
@@ -649,7 +660,7 @@ def load : IO Ctx := do
         pure o
     origins := origins.push origin
   let cwd := (← IO.FS.realPath (← IO.currentDir)).toString
-  return { env, origins, srcPath, cwd,
+  return { env, origins, srcPath, cwd, clashes,
            files := ← IO.mkRef {}, usedBy := ← IO.mkRef none }
 
 /-! ## Finding what was asked for -/
@@ -940,6 +951,9 @@ def answer (request : Json) : M Json := do
         ("cone", cones.getD n 0),
         ("sorryHere", uses.contains ``sorryAx),
         ("compiled", compiled)]
+  | "clashes" =>
+    return Json.arr <| (← read).clashes.map fun (kept, others, what) => Json.mkObj [
+      ("kept", toJson kept), ("others", toJson others), ("name", Json.str what)]
   | "list" =>
     let asked ← IO.ofExcept (request.getObjValAs? String "module")
     let mod ← if asked.endsWith ".lean" then moduleOfFile asked else pure asked.toName
@@ -978,6 +992,8 @@ def usage : String :=
 
 A target is File.lean:line, Module.Name:line, a name, or the end of a name.
 
+  --keep <module>  where modules cannot be loaded together, keep the side of this one: a module
+                   that clashes, or one that uses it (may be given more than once)
   --json           the answer as JSON
   --all            also list what comes from outside the project
   --up             tree: the theorems that use it, not those it uses
@@ -992,6 +1008,7 @@ def run (args : List String) : M UInt32 := do
   let style : Style := { color := flag "--color", all := flag "--all" }
   let rec words : List String → List String
     | "--depth" :: _ :: rest => words rest
+    | "--keep" :: _ :: rest => words rest
     | w :: rest => if w.startsWith "--" then words rest else w :: words rest
     | [] => []
   match words args with
@@ -1019,7 +1036,12 @@ def main (args : List String) : IO UInt32 := do
     IO.println Atlas.usage
     return (0 : UInt32)
   try
-    Atlas.run args |>.run (← Atlas.load)
+    -- The modules after each `--keep`.
+    let rec kept : List String → List Name
+      | "--keep" :: m :: rest => m.toName :: kept rest
+      | _ :: rest => kept rest
+      | [] => []
+    Atlas.run args |>.run (← Atlas.load ((kept args).foldl (·.insert ·) {}))
   catch e =>
     IO.eprintln s!"lean-atlas: {e}"
     return (1 : UInt32)

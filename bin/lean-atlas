@@ -10,15 +10,32 @@ done
 repo="$(cd "$(dirname "$self")/.." && pwd)"
 script="$repo/lean/Atlas.lean"
 
-# With no command, or with `ui`, the app opens; the other commands print and return.
-if [ "$#" -eq 0 ] || [ "$1" = "ui" ]; then
+# With no command, or with `ui`, the app opens; the other commands print and return. A
+# `--keep <module>` can come with either, and does not count as a command.
+rest=()
+skip=0
+for arg in "$@"; do
+  if [ "$skip" -eq 1 ]; then skip=0; continue; fi
+  if [ "$arg" = "--keep" ]; then skip=1; continue; fi
+  rest+=("$arg")
+done
+if [ "${#rest[@]}" -eq 0 ] || [ "${rest[0]}" = "ui" ]; then
   app="$repo/tui/target/release/lean-atlas-tui"
   if [ ! -x "$app" ]; then
     echo "lean-atlas: the app is not built: run 'cargo build --release' in $repo/tui" >&2
     exit 1
   fi
-  if [ "$#" -gt 0 ]; then shift; fi
-  exec "$app" "$@"
+  # The app is given everything but the command `ui`.
+  args=()
+  skip=0
+  dropped=0
+  for arg in "$@"; do
+    if [ "$skip" -eq 1 ]; then skip=0; args+=("$arg"); continue; fi
+    if [ "$arg" = "--keep" ]; then skip=1; args+=("$arg"); continue; fi
+    if [ "$arg" = "ui" ] && [ "$dropped" -eq 0 ]; then dropped=1; continue; fi
+    args+=("$arg")
+  done
+  exec "$app" ${args[@]+"${args[@]}"}
 fi
 
 # File arguments are given from where the command is typed; Lake runs at the project root.
